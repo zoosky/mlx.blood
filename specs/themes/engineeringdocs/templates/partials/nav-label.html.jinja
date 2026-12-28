@@ -1,0 +1,40 @@
+{# Page label with its id in front. The id comes from the file name (the URL's last segment):
+   a001-..., b001-..., e001-..., m001-..., r001-..., i001-...  -> A001, B001, ...
+   0001-...                                                    -> ADR-0001
+   UC-001-..., PROJ-4665-..., ft-001-...                        -> UC-001, PROJ-4665, FT-001
+   The id is not added when the title already starts with it (A-000: ..., PROJ-4114 - ..., m002: ...).
+   Pages without an id in the file name keep their title.
+   The label prefers the `short_title` frontmatter field (the short name a
+   section index used to give the page) over `nav_title` and `title`.
+   `full=true` (the page heading and the browser title) keeps `title`.
+   Backticks in a title (code in a bug's H1) are removed, because the label
+   also goes into the browser title and into `title="..."` attributes,
+   where no markup can go. `code=true` (the page H1 only) writes them as
+   <code> instead. #}
+{# Writes the text; with `code`, each `...` span as <code>. #}
+{% macro with_code(text, code) -%}
+{%- if code -%}{%- for part in text | split("`") -%}{%- if loop.index is even %}<code>{{ part }}</code>{% else %}{{ part }}{% endif -%}{%- endfor -%}
+{%- else -%}{{ text }}{%- endif -%}
+{%- endmacro %}
+{% macro nav_label(p, full=false, code=false) %}
+{%- set raw = p.title if full else ((p.custom.short_title if p.custom else none) or p.nav_title or p.title) -%}
+{%- set title = raw if code else raw | replace("`", "") -%}
+{%- set seg = p.url | split("/") | list | last -%}
+{%- set parts = seg | split("-") | list -%}
+{%- set digits = "0123456789" -%}
+{%- set ns = namespace(id="") -%}
+{%- if parts | length > 1 -%}
+  {%- if (parts[0] | length) in [4, 5] and (parts[0][:1] | lower) in "abcdefghijklmnopqrstuvwxyz" and parts[0][1:2] in digits and (parts[0][1:2] | length) == 1 -%}
+    {%- set ns.id = parts[0] | upper -%}
+  {%- elif (parts[0] | length) == 4 and parts[0][:1] in digits and (parts[0][:1] | length) == 1 -%}
+    {%- set ns.id = "ADR-" ~ parts[0] -%}
+  {%- elif (parts[1] | length) in [3, 4] and parts[1][:1] in digits and (parts[1][:1] | length) == 1 -%}
+    {%- set ns.id = (parts[0] | upper) ~ "-" ~ parts[1] -%}
+  {%- endif -%}
+{%- endif -%}
+{%- if ns.id -%}
+  {%- set norm = title | lower | replace("-", "") | replace(" ", "") | replace("_", "") -%}
+  {%- set idn = ns.id | lower | replace("-", "") -%}
+  {%- if norm[:(idn | length)] == idn -%}{{ with_code(title, code) }}{%- else -%}{{ ns.id }} {{ with_code(title | replace("Use Case: ", ""), code) }}{%- endif -%}
+{%- else -%}{{ with_code(title, code) }}{%- endif -%}
+{% endmacro %}

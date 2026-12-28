@@ -1,0 +1,58 @@
+site:
+  name: "mlx.blood"
+  description: "Specs of mlx.blood: Inkling 2 Mini on Apple Silicon, in Blood on MLX."
+  language: "en"
+  # The engineeringdocs theme measures URL depth with literal segment counts
+  # (section navigation, Live counts), so the site keeps the no-slash URLs.
+  trailing_slash: never
+
+server:
+  address: "127.0.0.1"
+  port: 4431
+
+content:
+  directory: "./content"
+  models_directory: "./models"
+  # Section indexes are named index.md.
+  index_files: [default.md, README.md, index.md]
+
+search:
+  backend: auto
+  content_length: 50000
+
+theme:
+  name: "engineeringdocs"
+  directory: "./themes"
+
+# Code block rendering
+code:
+  theme: "base16-ocean.dark"
+
+# Markdown extensions (all enabled by default)
+markdown:
+  tables: true
+  footnotes: true
+  strikethrough: true
+  tasklists: true
+  heading_attributes: true
+  wikilinks: true
+  smart_punctuation: true
+  math: true
+  definition_lists: true
+  gfm: true
+  superscript: true
+  subscript: true
+  metadata_blocks: true
+
+# Development settings
+dev:
+  hot_reload: true
+  browser_reload: true
+  poll_interval_ms: 100
+
+# Text-based diagrams (fenced code blocks tagged `mermaid`, `svgbob`, or `bob`).
+# `hybrid` = server-rendered SVG in production builds, client-rendered in dev.
+# The engineeringdocs theme ships a mermaid.js loader
+# (templates/partials/mermaid-loader) that runs in both modes.
+diagrams:
+  render_mode: hybrid

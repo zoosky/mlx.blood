@@ -1,0 +1,184 @@
+/// Arrays of MLX, over `mlx_shim.c`. The only file that names an `mp_*` symbol.
+///
+/// Operations are lazy and return at once. An error of MLX is kept in the shim, and the next `eval` or `read` fails with it, so that
+/// a formula can be written without a `?` after every step.
+namespace mlx
+
+pub extern service Mlx {
+    priv fn mp_error(mut buf: [u8]) -> u64 = "mp_error";
+    priv fn mp_open() -> i32 = "mp_open";
+    priv fn mp_device(mut buf: [u8]) -> u64 = "mp_device";
+    priv fn mp_memory(what: u32) -> u64 = "mp_memory";
+    priv fn mp_cache_limit(bytes: u64) = "mp_cache_limit";
+    priv fn mp_mark() -> u64 = "mp_mark";
+    priv fn mp_release(mark: u64) = "mp_release";
+    priv fn mp_sweep(mark: u64, live: [u64]) = "mp_sweep";
+    priv fn mp_keep(a: u64) -> u64 = "mp_keep";
+    priv fn mp_free(a: u64) = "mp_free";
+    priv fn mp_new(data: [u8], shape: [i32], dtype: u32) -> u64 = "mp_new";
+    priv fn mp_scalar(x: f32, dtype: u32) -> u64 = "mp_scalar";
+    priv fn mp_arange(start: i32, stop: i32, dtype: u32) -> u64 = "mp_arange";
+    priv fn mp_zeros(shape: [i32], dtype: u32) -> u64 = "mp_zeros";
+    priv fn mp_unary(op: u32, a: u64) -> u64 = "mp_unary";
+    priv fn mp_binary(op: u32, a: u64, b: u64) -> u64 = "mp_binary";
+    priv fn mp_axis(op: u32, a: u64, axis: i32, keep: bool) -> u64 = "mp_axis";
+    priv fn mp_dims(op: u32, a: u64, v: [i32]) -> u64 = "mp_dims";
+    priv fn mp_take(a: u64, index: u64, axis: i32, along: bool) -> u64 = "mp_take";
+    priv fn mp_where(c: u64, a: u64, b: u64) -> u64 = "mp_where";
+    priv fn mp_astype(a: u64, dtype: u32) -> u64 = "mp_astype";
+    priv fn mp_precise(on: bool) = "mp_precise";
+    priv fn mp_rounded(a: u64) -> u64 = "mp_rounded";
+    priv fn mp_view(a: u64, dtype: u32) -> u64 = "mp_view";
+    priv fn mp_from_fp8(a: u64, dtype: u32) -> u64 = "mp_from_fp8";
+    priv fn mp_concat(v: [u64], axis: i32) -> u64 = "mp_concat";
+    priv fn mp_dequantize(w: u64, scales: u64, fp8: bool, dtype: u32) -> u64 = "mp_dequantize";
+    priv fn mp_gather_qmm(x: u64, w: u64, scales: u64, index: u64, fp8: bool) -> u64 = "mp_gather_qmm";
+    priv fn mp_eval(v: [u64]) -> i32 = "mp_eval";
+    priv fn mp_read(a: u64, mut dst: [u8]) -> i32 = "mp_read";
+}
+
+pub struct MlxError { pub message: str }
+
+/// The values of `mlx_dtype`.
+pub const U8: u32 = 1
+pub const U32: u32 = 3
+pub const I32: u32 = 7
+pub const F32: u32 = 10
+pub const BF16: u32 = 12
+
+@derive(Copy)
+pub struct Arr { priv h: u64 }
+
+priv fn check(rc: i32) needs { Mlx } fails { MlxError } {
+    if rc != 0 {
+        let raw: [u8; 2048] = [0; 2048]
+        let n = Mlx.mp_error(mut raw)
+        let text = std.text.from_utf8_slice(raw[0..n]) catch { std.Malformed { .. } => "unreadable MLX error" }
+        fail MlxError { message: "MLX: $text" }
+    }
+}
+
+pub fn mlx_open() needs { Mlx } fails { MlxError } { check(Mlx.mp_open())? }
+
+pub fn mlx_device() -> str needs { Mlx } {
+    let raw: [u8; 256] = [0; 256]
+    let n = Mlx.mp_device(mut raw)
+    std.text.from_utf8_slice(raw[0..n]) catch { std.Malformed { .. } => "?" }
+}
+pub fn mlx_active() -> u64 needs { Mlx } { Mlx.mp_memory(0) }
+pub fn mlx_peak() -> u64 needs { Mlx } { Mlx.mp_memory(1) }
+/// How many bytes of freed buffers MLX may hold on to.
+pub fn mlx_cache_limit(bytes: u64) needs { Mlx } { Mlx.mp_cache_limit(bytes) }
+
+/// Arrays made after a mark are freed by `mlx_release`, except those that `keep` returned.
+pub fn mlx_mark() -> u64 needs { Mlx } { Mlx.mp_mark() }
+pub fn mlx_release(mark: u64) needs { Mlx } { Mlx.mp_release(mark) }
+/// Frees the arrays made after a mark, except the live ones. A step calls it often, so that MLX can reuse their buffers.
+pub fn mlx_sweep(mark: u64, live: [Arr]) needs { Mlx } {
+    let raw: Vec<u64> = [a.h for a in live]
+    Mlx.mp_sweep(mark, raw)
+}
+pub fn Arr.keep(a: Arr) -> Arr needs { Mlx } { Arr { h: Mlx.mp_keep(a.h) } }
+pub fn Arr.free(a: Arr) needs { Mlx } { Mlx.mp_free(a.h) }
+
+pub fn Arr.of_bytes(data: [u8], shape: [i32], dtype: u32) -> Arr needs { Mlx } { Arr { h: Mlx.mp_new(data, shape, dtype) } }
+pub fn Arr.of_f32(v: [f32], shape: [i32]) -> Arr needs { Mlx } {
+    let b = std.bytes.Bytes.new()
+    for x in v { b.push_u32_le(x.to_bits()) }
+    Arr.of_bytes(b, shape, F32)
+}
+pub fn Arr.of_u32(v: [u32], shape: [i32]) -> Arr needs { Mlx } {
+    let b = std.bytes.Bytes.new()
+    for x in v { b.push_u32_le(x) }
+    Arr.of_bytes(b, shape, U32)
+}
+pub fn num(x: f32) -> Arr needs { Mlx } { Arr { h: Mlx.mp_scalar(x, F32) } }
+pub fn num_as(x: f32, dtype: u32) -> Arr needs { Mlx } { Arr { h: Mlx.mp_scalar(x, dtype) } }
+pub fn whole(x: f32) -> Arr needs { Mlx } { Arr { h: Mlx.mp_scalar(x, U32) } }
+pub fn arange(start: i32, stop: i32, dtype: u32) -> Arr needs { Mlx } { Arr { h: Mlx.mp_arange(start, stop, dtype) } }
+pub fn zeros(shape: [i32], dtype: u32) -> Arr needs { Mlx } { Arr { h: Mlx.mp_zeros(shape, dtype) } }
+
+priv fn un(op: u32, a: Arr) -> Arr needs { Mlx } { Arr { h: Mlx.mp_unary(op, a.h) } }
+pub fn Arr.abs(a: Arr) -> Arr needs { Mlx } { un(0, a) }
+pub fn Arr.exp(a: Arr) -> Arr needs { Mlx } { un(1, a) }
+pub fn Arr.ln(a: Arr) -> Arr needs { Mlx } { un(2, a) }
+pub fn Arr.log1p(a: Arr) -> Arr needs { Mlx } { un(3, a) }
+pub fn Arr.tanh(a: Arr) -> Arr needs { Mlx } { un(4, a) }
+pub fn Arr.sigmoid(a: Arr) -> Arr needs { Mlx } { un(5, a) }
+pub fn Arr.sqrt(a: Arr) -> Arr needs { Mlx } { un(6, a) }
+pub fn Arr.rsqrt(a: Arr) -> Arr needs { Mlx } { un(7, a) }
+pub fn Arr.neg(a: Arr) -> Arr needs { Mlx } { un(8, a) }
+pub fn Arr.square(a: Arr) -> Arr needs { Mlx } { un(9, a) }
+pub fn Arr.to_fp8(a: Arr) -> Arr needs { Mlx } { un(10, a) }
+
+priv fn bin(op: u32, a: Arr, b: Arr) -> Arr needs { Mlx } { Arr { h: Mlx.mp_binary(op, a.h, b.h) } }
+pub fn Arr.add(a: Arr, b: Arr) -> Arr needs { Mlx } { bin(0, a, b) }
+pub fn Arr.sub(a: Arr, b: Arr) -> Arr needs { Mlx } { bin(1, a, b) }
+pub fn Arr.mul(a: Arr, b: Arr) -> Arr needs { Mlx } { bin(2, a, b) }
+pub fn Arr.div(a: Arr, b: Arr) -> Arr needs { Mlx } { bin(3, a, b) }
+pub fn Arr.matmul(a: Arr, b: Arr) -> Arr needs { Mlx } { bin(4, a, b) }
+pub fn Arr.max(a: Arr, b: Arr) -> Arr needs { Mlx } { bin(5, a, b) }
+pub fn Arr.min(a: Arr, b: Arr) -> Arr needs { Mlx } { bin(6, a, b) }
+pub fn Arr.lt(a: Arr, b: Arr) -> Arr needs { Mlx } { bin(7, a, b) }
+pub fn Arr.le(a: Arr, b: Arr) -> Arr needs { Mlx } { bin(8, a, b) }
+pub fn Arr.both(a: Arr, b: Arr) -> Arr needs { Mlx } { bin(10, a, b) }
+pub fn Arr.bits(a: Arr, b: Arr) -> Arr needs { Mlx } { bin(11, a, b) }
+pub fn Arr.scale(a: Arr, x: f32) -> Arr needs { Mlx } { a.mul(num(x)) }
+
+priv fn ax(op: u32, a: Arr, axis: i32, keep: bool) -> Arr needs { Mlx } { Arr { h: Mlx.mp_axis(op, a.h, axis, keep) } }
+/// Along the last axis, which stays with length 1.
+pub fn Arr.sum_last(a: Arr) -> Arr needs { Mlx } { ax(0, a, -1, true) }
+pub fn Arr.max_last(a: Arr) -> Arr needs { Mlx } { ax(1, a, -1, true) }
+pub fn Arr.lse_last(a: Arr) -> Arr needs { Mlx } { ax(2, a, -1, true) }
+pub fn Arr.softmax_last(a: Arr) -> Arr needs { Mlx } { ax(3, a, -1, false) }
+pub fn Arr.argmax_last(a: Arr) -> Arr needs { Mlx } { ax(4, a, -1, false) }
+pub fn Arr.argsort_last(a: Arr) -> Arr needs { Mlx } { ax(5, a, -1, false) }
+/// The sum over an axis, which goes away.
+pub fn Arr.sum(a: Arr, axis: i32) -> Arr needs { Mlx } { ax(0, a, axis, false) }
+
+pub fn Arr.reshape(a: Arr, shape: [i32]) -> Arr needs { Mlx } { Arr { h: Mlx.mp_dims(0, a.h, shape) } }
+pub fn Arr.permute(a: Arr, axes: [i32]) -> Arr needs { Mlx } { Arr { h: Mlx.mp_dims(1, a.h, axes) } }
+pub fn Arr.broadcast(a: Arr, shape: [i32]) -> Arr needs { Mlx } { Arr { h: Mlx.mp_dims(2, a.h, shape) } }
+/// `v` has the start of every axis, and then the end of every axis.
+pub fn Arr.slice(a: Arr, v: [i32]) -> Arr needs { Mlx } { Arr { h: Mlx.mp_dims(3, a.h, v) } }
+pub fn Arr.take(a: Arr, index: Arr, axis: i32) -> Arr needs { Mlx } { Arr { h: Mlx.mp_take(a.h, index.h, axis, false) } }
+pub fn Arr.take_along(a: Arr, index: Arr, axis: i32) -> Arr needs { Mlx } { Arr { h: Mlx.mp_take(a.h, index.h, axis, true) } }
+/// `yes` where `c` holds, and `no` elsewhere.
+pub fn pick(c: Arr, yes: Arr, no: Arr) -> Arr needs { Mlx } { Arr { h: Mlx.mp_where(c.h, yes.h, no.h) } }
+pub fn Arr.to(a: Arr, dtype: u32) -> Arr needs { Mlx } { Arr { h: Mlx.mp_astype(a.h, dtype) } }
+/// Rounded to a bfloat16, but still stored as f32.
+pub fn Arr.rounded(a: Arr) -> Arr needs { Mlx } { Arr { h: Mlx.mp_rounded(a.h) } }
+/// Makes `rounded` do nothing, to tell the effect of the rounding from an error.
+pub fn mlx_precise(on: bool) needs { Mlx } { Mlx.mp_precise(on) }
+/// The same bits as another type.
+pub fn Arr.view(a: Arr, dtype: u32) -> Arr needs { Mlx } { Arr { h: Mlx.mp_view(a.h, dtype) } }
+pub fn Arr.from_fp8(a: Arr) -> Arr needs { Mlx } { Arr { h: Mlx.mp_from_fp8(a.h, F32) } }
+pub fn concat(v: [Arr], axis: i32) -> Arr needs { Mlx } {
+    let raw: Vec<u64> = [a.h for a in v]
+    Arr { h: Mlx.mp_concat(raw, axis) }
+}
+
+/// A matrix in a block-scaled format as numbers, without a scale per tensor.
+pub fn dequantize(w: Arr, scales: Arr, fp8: bool) -> Arr needs { Mlx } { Arr { h: Mlx.mp_dequantize(w.h, scales.h, fp8, F32) } }
+/// x * W^T with the matrix W = w[index].
+pub fn gather_qmm(x: Arr, w: Arr, scales: Arr, index: Arr, fp8: bool) -> Arr needs { Mlx } { Arr { h: Mlx.mp_gather_qmm(x.h, w.h, scales.h, index.h, fp8) } }
+
+pub fn eval(v: [Arr]) needs { Mlx } fails { MlxError } {
+    let raw: Vec<u64> = [a.h for a in v]
+    check(Mlx.mp_eval(raw))?
+}
+/// The `n` values as bytes. `width` is the size of one.
+pub fn Arr.bytes(a: Arr, n: u64, width: u64) -> Vec<u8> needs { Mlx } fails { MlxError } {
+    let out: Vec<u8> = Vec.filled(n * width, 0u8)
+    check(Mlx.mp_read(a.h, mut out))?
+    out
+}
+priv fn word(b: [u8], i: u64) -> u32 { b[4 * i].to_u32() | (b[4 * i + 1].to_u32() << 8) | (b[4 * i + 2].to_u32() << 16) | (b[4 * i + 3].to_u32() << 24) }
+pub fn Arr.floats(a: Arr, n: u64) -> Vec<f32> needs { Mlx } fails { MlxError } {
+    let b = a.to(F32).bytes(n, 4)?
+    [std.f32.from_bits(word(b, i)) for i in 0u64..n]
+}
+pub fn Arr.words(a: Arr, n: u64) -> Vec<u32> needs { Mlx } fails { MlxError } {
+    let b = a.to(U32).bytes(n, 4)?
+    [word(b, i) for i in 0u64..n]
+}

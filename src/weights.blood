@@ -1,0 +1,94 @@
+/// Reads tensors of the model's safetensors file. The logic is that of ink_load.blood in llama.blood, with the size taken from the
+/// open file, because the files of a Hugging Face cache are symbolic links.
+namespace mlx
+
+priv const HEAD_LIMIT: u64 = 16_777_216
+
+pub struct Tensor { pub dtype: str, pub shape: Vec<i32>, pub off: u64, pub len: u64 }
+pub struct Weights { path: str, base: u64, pub tensors: Map<str, Tensor> }
+
+priv fn bad(message: str) -> MlxError { MlxError { message: message.clone() } }
+
+priv fn read_part(path: str, at: u64, n: u64) -> Vec<u8> needs { std.sys.Fs } fails { MlxError } {
+    try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        let r = try std.sys.Fs.read_exact_at(fd, at, n)
+        std.sys.Fs.close_quiet(move fd)
+        r?
+    } catch {
+        std.sys.IoError { .. } => fail bad("cannot read $n bytes of $path"),
+    }
+}
+priv fn file_size(path: str) -> u64 needs { std.sys.Fs } fails { MlxError } {
+    try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        let r = try std.sys.Fs.stat_fd(fd)
+        std.sys.Fs.close_quiet(move fd)
+        r?.len
+    } catch {
+        std.sys.IoError { .. } => fail bad("cannot open $path"),
+    }
+}
+
+pub fn Weights.open(dir: str) -> Weights needs { std.sys.Fs } fails { MlxError } {
+    let path = "$dir/model-00001-of-00001.safetensors"
+    let size = file_size(path)?
+    if size < 8 { fail bad("$path is too short") }
+    let first = read_part(path, 0, 8)?
+    let head: u64 = 0
+    for i in 0u64..8 { head = head | (first[i].to_u64() << (8 * i)) }
+    if head > HEAD_LIMIT || head > size - 8 { fail bad("$path has a bad header length") }
+    let text = read_part(path, 8, head)?
+    let data = size - 8 - head
+    let out = Map.new<str, Tensor>()
+    try {
+        let c = std.json.Cursor.new(text)
+        while c.next_field()? is .Some(f) {
+            let name = std.text.from_utf8_slice(f.key_raw)?
+            if name == "__metadata__" { continue }
+            let shape: Vec<i32> = []
+            let dims = f.value.field("shape")?
+            while dims.next_elem()? is .Some(x) {
+                let d = x.as_u64()?
+                if d > 1_000_000 { fail bad("tensor $name has a bad shape") }
+                shape.push(d.to_i32())
+            }
+            let ends: Vec<u64> = []
+            let offs = f.value.field("data_offsets")?
+            while offs.next_elem()? is .Some(x) { ends.push(x.as_u64()?) }
+            if ends.len() != 2 || ends[0] > ends[1] || ends[1] > data { fail bad("tensor $name has bad data offsets") }
+            out.insert(name, Tensor { dtype: f.value.field("dtype")?.as_str()?, shape, off: ends[0], len: ends[1] - ends[0] })
+        }
+    } catch {
+        std.json.Bad { .. } => fail bad("the safetensors header is not valid JSON"),
+        std.Malformed { .. } => fail bad("the safetensors header is not UTF-8"),
+        MlxError { message } => fail MlxError { message },
+    }
+    Weights { path, base: 8 + head, tensors: out }
+}
+
+/// The bytes of a tensor, or of entry `i` of its first axis.
+pub fn Weights.raw(w: Weights, name: str) -> Vec<u8> needs { std.sys.Fs } fails { MlxError } {
+    let .Some(t) = w.tensors.lookup(name) else { fail bad("missing tensor $name") }
+    read_part(w.path, w.base + t.off, t.len)?
+}
+pub fn Weights.raw_at(w: Weights, name: str, i: u64) -> Vec<u8> needs { std.sys.Fs } fails { MlxError } {
+    let .Some(t) = w.tensors.lookup(name) else { fail bad("missing tensor $name") }
+    let each = t.len / t.shape[0].to_u64()
+    read_part(w.path, w.base + t.off + i * each, each)?
+}
+
+/// The tensor as an array that stays. F8_E4M3 and U8 become bytes.
+pub fn Weights.load(w: Weights, name: str) -> Arr needs { Mlx, std.sys.Fs } fails { MlxError } {
+    let .Some(t) = w.tensors.lookup(name) else { fail bad("missing tensor $name") }
+    let dtype = match t.dtype {
+        "F32" => F32
+        "BF16" => BF16
+        "U8" | "F8_E4M3" => U8
+        _ => fail bad("tensor $name has the unknown type ${t.dtype}")
+    }
+    let mark = mlx_mark()
+    let a = Arr.of_bytes(w.raw(name)?, t.shape, dtype).keep()
+    mlx_release(mark)
+    a
+}

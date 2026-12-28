@@ -1,0 +1,35 @@
+# Component manifest for spec-summary.
+#
+# It draws a summary table: one row for each spec model, with the count of
+# its specs in each state, and a total row. The counts come from the
+# `state` field of the specs, so the summary needs no hand edit.
+#
+#   {% spec-summary rows=[{model: "feature", title: "Features", href: "/features"}] /%}
+name: spec-summary
+description: The count of the specs in each state, for each model.
+context: [all_pages]
+params:
+  - name: rows
+    type: list
+    required: true
+    description: The models, in the order of the rows, with the title of each.
+    items:
+      type: object
+      fields:
+        - name: model
+          type: enum
+          values:
+            - feature
+            - bug
+            - epic
+            - decision
+          required: true
+          description: The model of the specs that the row counts.
+        - name: title
+          type: string
+          required: true
+          description: The title of the row.
+        - name: href
+          type: string
+          required: false
+          description: The page the title links to, e.g. the section index.

@@ -1,0 +1,50 @@
+name: Epic
+description: >-
+  A themed, multi-phase work stream grouping related features and bugs. Lives
+  under content/epics/ and is named eNNN-slug.
+
+# Built-in fields validated by core; declare custom fields only.
+
+# Page identity (accent 0.28): an optional stable uid plus a human alias
+# matching the filename prefix. Set `alias:` in frontmatter to make a page
+# addressable by that label (e.g. from computed `via` queries).
+uid:
+  required: false
+alias:
+  grammar: "e{number:3}"
+  scope: global
+  renumber: retire
+  allocation: local
+
+# Live counts over the features whose `epic:` frontmatter names this epic's
+# alias (e.g. `epic: e003`). Features that carry a free-text epic title
+# instead are not counted. Read with `accent query computed /epics/<page>`.
+computed:
+  features_total: { query: count, from: feature, via: epic }
+  features_done: { query: count, from: feature, via: epic, where: { state: done } }
+  features_by_state: { query: group, from: feature, via: epic, by: state }
+
+fields:
+  state:
+    type: enum
+    values: [draft, proposed, in_progress, done, resolved, superseded, historical]
+    required: false
+    label: Status
+  owner:
+    type: string
+    required: false
+    label: Owner
+  related:
+    type: list
+    items: { type: string }
+    required: false
+    label: Related Pages
+    default: []
+    description: Feature, bug, or decision IDs that make up this epic.
+
+# Epic filename: e{number:3}-{slug}.md
+# e.g. e001-lorem-ipsum.md
+filename:
+  file:
+    pattern: "e{number:3}-{slug}.md"
+    description: "Epic filename: e + 3-digit number + slug, e.g. e001-slug.md"

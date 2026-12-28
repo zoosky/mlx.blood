@@ -1,0 +1,22 @@
+name: Tracker
+description: >-
+  A section index or status page, bound by `model: tracker` frontmatter.
+  Carries the corpus-wide state groupings as computed values, so the
+  rendered page shows live numbers no hand edit can desynchronize.
+
+# One subject for each section with a lifecycle `state`. The subject name is
+# the section folder (`features`, `decisions`, ...): the engineeringdocs theme shows
+# the Live counts panel on the site root and on the index of a section whose
+# name is a subject, and the card of that section leads.
+#
+# The section navigation pins a tracker page above its Open and Done tabs,
+# and the spec-table component never lists a tracker page as a row.
+computed:
+  features_total: { query: count, from: feature }
+  features_by_state: { query: group, from: feature, by: state }
+  epics_total: { query: count, from: epic }
+  epics_by_state: { query: group, from: epic, by: state }
+  bugs_total: { query: count, from: bug }
+  bugs_by_state: { query: group, from: bug, by: state }
+  decisions_total: { query: count, from: decision }
+  decisions_by_state: { query: group, from: decision, by: state }

@@ -1,0 +1,94 @@
+name: Decision
+description: >-
+  An Architectural Decision Record (ADR) written to the MADR 4 standard
+  (https://adr.github.io/madr/, template
+  https://github.com/adr/madr/releases/tag/4.0.0). Captures a significant
+  design decision -- its context and problem, the options weighed, and the
+  chosen outcome with consequences. Lives under content/decisions/ in the NNNN
+  namespace.
+
+# Built-in frontmatter (title, status, date, author, lead, tags, menu, ...) is
+# validated by accent's core and must NOT be declared here -- model validation
+# only sees custom fields. Declare custom fields only.
+#
+# MADR-4 mapping: the MADR template front-matter is `status`, `date`,
+# `decision-makers`, `consulted`, `informed`. Accent reserves the built-in
+# `status` for the page PUBLISH state ("published"/"draft"/"review"/
+# "archived"), so the MADR decision lifecycle is carried by `state` instead
+# (consistent with every other model of this site). `date` is a built-in and is
+# used as-is; `decision-makers`, `consulted` and `informed` are declared below
+# with their MADR names. The section body follows the MADR 4 template verbatim
+# (Context and Problem Statement -> Decision Drivers -> Considered Options ->
+# Decision Outcome [Consequences, Confirmation] -> Pros and Cons of the Options
+# -> More Information).
+
+# Page identity (accent 0.28): an optional stable uid plus a human alias
+# matching the filename prefix. Set `alias:` in frontmatter to make a page
+# addressable by that label (e.g. from computed `via` queries).
+uid:
+  required: false
+alias:
+  grammar: "{number:4}"
+  scope: global
+  renumber: retire
+  allocation: local
+
+fields:
+  state:
+    type: enum
+    values: [proposed, rejected, accepted, deprecated, superseded, historical]
+    required: false
+    label: Status
+    description: >-
+      MADR decision lifecycle (the MADR `status`). `proposed` (under
+      discussion), `accepted` (decided and in effect), `rejected`, `deprecated`,
+      or `superseded` by a later ADR.
+  decision-makers:
+    type: list
+    items: { type: string }
+    required: false
+    label: Decision-makers
+    default: []
+    description: Everyone involved in making the decision (MADR `decision-makers`).
+  consulted:
+    type: list
+    items: { type: string }
+    required: false
+    label: Consulted
+    default: []
+    description: >-
+      Subject-matter experts consulted, with two-way communication
+      (MADR `consulted`).
+  informed:
+    type: list
+    items: { type: string }
+    required: false
+    label: Informed
+    default: []
+    description: >-
+      People kept up to date on progress, one-way communication
+      (MADR `informed`).
+  epic:
+    type: string
+    required: false
+    label: Epic
+    description: ID or title of the epic this decision belongs to.
+  file_refs:
+    type: list
+    items: { type: string }
+    required: false
+    label: Source References
+    default: []
+  related:
+    type: list
+    items: { type: string }
+    required: false
+    label: Related Pages
+    default: []
+
+# Flat ADR filename: NNNN-slug.md (4-digit zero-padded number + slug),
+# e.g. 0001-lorem-ipsum.md.
+filename:
+  file:
+    pattern: "{number:4}-{slug}.md"
+    description: ADR, 4-digit number + slug.

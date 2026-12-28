@@ -1,0 +1,470 @@
+/// Inkling 2 Mini as array operations: the text model, one stream, no drafter. It follows the kernels in
+/// llama.blood/src/kernels/cuda/inkling and rounds to bfloat16 in the same places. T is the number of tokens of a step.
+namespace mlx
+
+pub const VISITS: u64 = 48
+priv const LAYERS: u64 = 24
+priv const D: i32 = 2304
+priv const NE: i32 = 1152
+priv const VOCAB: i32 = 200058
+priv const FIFTH: f32 = 0.4472135954999579f32 // 5^-0.5
+priv const HUGE: f32 = 3.4e38f32
+
+/// A message controller: down to rank 64, and up to the gain and the forget values.
+@derive(Copy)
+priv struct Control { down: Arr, gain: Arr, forget: Arr, query: Arr }
+
+@derive(Copy)
+priv struct Expert { code: Arr, scale: Arr, amax: Arr, den: Arr }
+
+/// Weights are transposed, so that a product is x * W.
+priv struct Layer {
+    full: bool
+    fp8: bool
+    q: Arr
+    r: Arr
+    gate: Arr
+    sink: Arr
+    k: Arr
+    v: Arr
+    wo: Arr
+    /// Taps by position [1024, 4], the oldest one first. In a FULL layer the products give 4 more taps per head and token.
+    k_taps: Arr
+    v_taps: Arr
+    k_dyn: Arr
+    v_dyn: Arr
+    q_scale: Arr
+    r_scale: Arr
+    rel: Arr
+    attn_taps: Arr
+    mlp_taps: Arr
+    /// One of each, or in a FULL layer those of q, k, and v.
+    norms: Vec<Arr>
+    queries: Vec<Arr>
+    mlp_norm: Arr
+    mlp_query: Arr
+    router: Arr
+    shift: Arr
+    up: Expert
+    down: Expert
+    /// Of q, k, v, and the MLP. Empty outside the loop.
+    ctrl: Vec<Control>
+}
+
+pub struct Model {
+    embed: Arr
+    embed_norm: Arr
+    norm: Arr
+    out_query: Arr
+    head: Arr
+    layers: Vec<Layer>
+}
+
+/// What a visit remembers: keys and values [n, 8, 128], and the last 3 inputs of its 4 convolutions.
+@derive(Copy)
+priv struct Memory { k: Arr, v: Arr, hk: Arr, hv: Arr, ha: Arr, hm: Arr }
+
+pub struct Stream {
+    pub pos: u64
+    /// Gives the experts their inputs as they are, without the quantization that the model was made for. The implementation in
+    /// transformers does so, and a comparison with it needs the same.
+    pub plain: bool
+    mem: Vec<Memory>
+    /// With `tracing`, a step adds the arrays that a reference can be compared with. They go away with the next step.
+    pub tracing: bool
+    pub trace: Vec<(str, Arr)>
+}
+
+priv fn Weights.rows(w: Weights, name: str) -> Arr needs { Mlx, std.sys.Fs } fails { MlxError } {
+    let mark = mlx_mark()
+    let raw = w.load(name)?
+    let a = raw.to(F32).keep()
+    eval([a])?
+    raw.free()
+    mlx_release(mark)
+    a
+}
+/// A matrix for products from the left, as f32.
+priv fn Weights.dense(w: Weights, name: str) -> Arr needs { Mlx, std.sys.Fs } fails { MlxError } {
+    let mark = mlx_mark()
+    let raw = w.load(name)?
+    let a = raw.to(F32).permute([1, 0]).keep()
+    eval([a])?
+    raw.free()
+    mlx_release(mark)
+    a
+}
+priv fn part(a: Arr, i: i32) -> Arr needs { Mlx } fails { MlxError } {
+    let mark = mlx_mark()
+    let x = a.slice([i, 0, i + 1, D]).reshape([D]).keep()
+    eval([x])?
+    mlx_release(mark)
+    x
+}
+
+priv fn Weights.expert(w: Weights, name: str, fp8: bool) -> Expert needs { Mlx, std.sys.Fs } fails { MlxError } {
+    let mark = mlx_mark()
+    let raw = w.load(name)?
+    let code = raw.view(U32).keep()
+    let scale = w.load("${name}_scale")?
+    let amax = if fp8 { num(1.0f32).keep() } else { w.rows("${name}_amax")? }
+    let den = if fp8 { num(1.0f32).keep() } else { w.rows("${name}_outer_scale_denominator")? }
+    eval([code, scale, amax, den])?
+    raw.free()
+    mlx_release(mark)
+    Expert { code, scale, amax, den }
+}
+
+priv fn Model.layer(w: Weights, l: u64, cross: Arr, cross_kv: Arr) -> Layer needs { Mlx, std.sys.Fs } fails { MlxError } {
+    let n = "model.llm.layers.$l"
+    let full = l % 6 == 5
+    let fp8 = l >= 20
+    let none = num(0.0f32).keep()
+    let norms: Vec<Arr> = []
+    let queries: Vec<Arr> = []
+    if full { for s in ["q", "k", "v"] { norms.push(w.rows("$n.${s}_input_norm.weight")?) } } else { norms.push(w.rows("$n.attn_norm.weight")?) }
+    if l > 0 {
+        let q = w.rows("model.llm.attn_res.attn_queries.${l - 1}")?
+        if full { for i in 0i32..3 { queries.push(part(q, i)?) } } else { queries.push(q) }
+    }
+    let ctrl: Vec<Control> = []
+    if l >= 6 && l < 18 {
+        let i = 2 * (l - 6).to_i32()
+        let from = [part(cross, i)?, part(cross_kv, i)?, part(cross_kv, i + 1)?, part(cross, i + 1)?]
+        let s: u64 = 0
+        for name in ["attn", "k", "v", "mlp"] {
+            let c = "$n.controllers.$name"
+            ctrl.push(Control { down: w.dense("$c.down_weight")?, gain: w.dense("$c.gain_weight")?, forget: w.dense("$c.forget_weight")?, query: from[s] })
+            s += 1
+        }
+    }
+    // The static taps of a FULL layer are [4, 1024], the newest one first. Here all are [1024, 4], the oldest first.
+    let taps: Vec<Arr> = []
+    for s in ["k", "v"] {
+        let mark = mlx_mark()
+        let t = if full { w.rows("$n.attn.${s}_sconv.static_w")?.permute([1, 0]).take(Arr.of_u32([3, 2, 1, 0], [4]), 1) } else { w.rows("$n.attn.${s}_sconv.weight")?.reshape([1024, 4]) }
+        let t2 = t.keep()
+        eval([t2])?
+        mlx_release(mark)
+        taps.push(t2)
+    }
+    Layer {
+        full, fp8, norms, queries, ctrl,
+        q: w.dense("$n.attn.wq_du.weight")?,
+        r: w.dense("$n.attn.wr_du.weight")?,
+        gate: w.dense("$n.attn.gate_attn.weight")?,
+        sink: w.dense("$n.attn.attn_sink_proj.weight")?,
+        k: w.dense("$n.attn.wk_dv.weight")?,
+        v: w.dense("$n.attn.wv_dv.weight")?,
+        wo: w.dense("$n.attn.wo_ud.weight")?,
+        k_taps: taps[0],
+        v_taps: taps[1],
+        k_dyn: if full { w.dense("$n.attn.k_sconv.weight_proj")? } else { none },
+        v_dyn: if full { w.dense("$n.attn.v_sconv.weight_proj")? } else { none },
+        q_scale: w.rows("$n.attn.q_l2_clip.scale")?,
+        r_scale: w.rows("$n.attn.rel_l2_clip.scale")?,
+        rel: w.rows("$n.attn.rel_logits_proj.proj")?,
+        attn_taps: w.rows("$n.attn_sconv.weight")?.reshape([D, 4]).keep(),
+        mlp_taps: w.rows("$n.mlp_sconv.weight")?.reshape([D, 4]).keep(),
+        mlp_norm: w.rows("$n.mlp_norm.weight")?,
+        mlp_query: w.rows("model.llm.attn_res.mlp_queries.$l")?,
+        router: w.dense("$n.mlp.gate.weight")?,
+        shift: w.rows("$n.mlp.gate.bias")?,
+        up: w.expert("$n.mlp.experts.w13_weight", fp8)?,
+        down: w.expert("$n.mlp.experts.w2_weight", fp8)?,
+    }
+}
+
+pub fn Model.open(w: Weights) -> Model needs { Mlx, std.sys.Fs } fails { MlxError } {
+    let cross = w.rows("model.llm.middle_cycle_cross_pass_queries")?
+    let cross_kv = w.rows("model.llm.middle_cycle_cross_pass_kv_queries")?
+    let layers: Vec<Layer> = []
+    for l in 0u64..LAYERS { layers.push(Model.layer(w, l, cross, cross_kv)?) }
+    Model {
+        embed: w.load("model.llm.embed.weight")?,
+        embed_norm: w.rows("model.llm.embed_norm.weight")?,
+        norm: w.rows("model.llm.norm.weight")?,
+        out_query: w.rows("model.llm.attn_res.output_query")?,
+        head: w.dense("model.llm.unembed.weight")?,
+        layers,
+    }
+}
+
+pub fn Stream.new() -> Stream needs { Mlx } {
+    let mem: Vec<Memory> = []
+    for _v in 0u64..VISITS {
+        let e = zeros([0, 8, 128], F32)
+        let kv = zeros([3, 1024], F32)
+        let x = zeros([3, D], F32)
+        mem.push(Memory { k: e.keep(), v: e.keep(), hk: kv.keep(), hv: kv.keep(), ha: x.keep(), hm: x.keep() })
+    }
+    Stream { pos: 0, plain: false, mem, tracing: false, trace: [] }
+}
+
+/// Every row divided by its root mean square.
+priv fn unit(x: Arr) -> Arr needs { Mlx } { x.mul(x.square().sum_last().scale(1.0f32 / 2304.0f32).add(num(1e-6f32)).rsqrt()) }
+
+/// Depth attention: the blocks, each divided by its RMS, weighted by a softmax over their products with the query.
+priv fn mix(blocks: [Arr], query: Arr) -> Arr needs { Mlx } {
+    let normed: Vec<Arr> = [unit(b) for b in blocks]
+    let scores: Vec<Arr> = [b.mul(query).sum_last().scale(1.0f32 / 48.0f32) for b in normed]
+    let p = concat(scores, -1).softmax_last()
+    let out = zeros([1], F32)
+    for i in 0u64..blocks.len() { out = out.add(normed[i].mul(p.slice([0, i.to_i32(), 2_000_000, i.to_i32() + 1]))) }
+    out
+}
+
+/// (1 - tanh(forget)) * input + tanh(gain) * message, normalized.
+priv fn blend(dest: Arr, bank: [Arr], c: Control, norm: Arr) -> Arr needs { Mlx } {
+    let msg = mix(bank, c.query)
+    let hid = concat([unit(dest).rounded(), unit(msg).rounded()], -1).matmul(c.down).rounded()
+    let keep = num(1.0f32).sub(hid.matmul(c.forget).tanh())
+    unit(keep.mul(dest).add(hid.matmul(c.gain).tanh().mul(msg))).mul(norm).rounded()
+}
+
+/// The sum over this position and the 3 before it. `x` is [T, W], `old` has the 3 rows before it, and `taps` is [W, 4], or
+/// [T, W, 4] when they depend on the token, the oldest first. Returns the sum and the rows for the next step.
+priv fn convolve(x: Arr, old: Arr, taps: Arr, per_token: bool, t: i32, width: i32) -> (Arr, Arr) needs { Mlx } {
+    let all = concat([old, x], 0)
+    let sum = zeros([1], F32)
+    for i in 0i32..4 {
+        let tap = if per_token { taps.slice([0, 0, i, t, width, i + 1]).reshape([t, width]) } else { taps.slice([0, i, width, i + 1]).reshape([width]) }
+        sum = sum.add(all.slice([i, 0, i + t, width]).mul(tap))
+    }
+    (sum, all.slice([t, 0, t + 3, width]))
+}
+
+/// Scales vectors along the last axis down to the length `limit`.
+priv fn clip(x: Arr, limit: f32) -> Arr needs { Mlx } { x.mul(num(limit).div(x.square().sum_last().sqrt().add(num(1e-6f32))).min(num(1.0f32))) }
+
+/// The taps of a key or value convolution. A FULL layer adds 4 taps per token and head, which come the newest one first.
+priv fn Layer.taps(l: Layer, fixed: Arr, dyn: Arr, x: Arr, t: i32) -> Arr needs { Mlx } {
+    if !l.full { return fixed }
+    let own = x.matmul(dyn).rounded().reshape([t, 8, 1, 4]).take(Arr.of_u32([3, 2, 1, 0], [4]), 3)
+    own.broadcast([t, 8, 128, 4]).reshape([t, 1024, 4]).add(fixed)
+}
+
+priv fn attention(l: Layer, xin: [Arr], mut m: Memory, pos: u64, t: i32) -> Arr needs { Mlx } {
+    let end = pos.to_i32() + t
+    let gates = xin[0].matmul(l.gate).rounded().reshape([t, 24, 128])
+    let sink = xin[0].matmul(l.sink).rounded().permute([1, 0]).reshape([24, t, 1])
+    let place = arange(pos.to_i32(), end, F32)
+    let tau = if l.full { num(1.0f32).add(place.add(num(1.0f32)).scale(1.0f32 / 8192.0f32).max(num(1.0f32)).ln().scale(0.1f32)).reshape([t, 1, 1]) } else { num(1.0f32) }
+    // Queries, and the bias of the 1,024 distances.
+    let q = clip(xin[0].matmul(l.q).rounded().reshape([t, 24, 128]).mul(l.q_scale), 22.627416997969522f32).rounded().mul(tau).rounded()
+    let r = clip(xin[0].matmul(l.r).rounded().reshape([t, 24, 16]).mul(l.r_scale), 8.0f32).rounded().mul(tau).rounded()
+    let rel = r.matmul(l.rel).rounded()
+    // Keys and values: a convolution each, then a length.
+    let share = if l.full { 1.0f32 / 3.0f32 } else { FIFTH }
+    let k_in = xin[1].matmul(l.k).rounded()
+    let v_in = xin[2].matmul(l.v).rounded()
+    let ck = convolve(k_in, m.hk, l.taps(l.k_taps, l.k_dyn, xin[1], t), l.full, t, 1024)
+    let cv = convolve(v_in, m.hv, l.taps(l.v_taps, l.v_dyn, xin[2], t), l.full, t, 1024)
+    let k = clip(ck.0.add(k_in).scale(share).rounded().reshape([t, 8, 128]), 22.627416997969522f32).rounded()
+    let v0 = cv.0.add(v_in).scale(share).rounded().reshape([t, 8, 128])
+    let v = v0.mul(v0.square().sum_last().scale(1.0f32 / 128.0f32).add(num(1e-6f32)).rsqrt()).rounded()
+    // A sliding window needs the 1,023 rows before the step at most.
+    let past = if l.full { pos.to_i32() } else { std.num.min(pos.to_i32(), 1023i32) }
+    let n = past + t
+    m.k = concat([m.k, k], 0)
+    m.v = concat([m.v, v], 0)
+    m.hk = ck.1
+    m.hv = cv.1
+    // Scores [24, T, n]. 3 query heads share a key head.
+    let head = Arr.of_u32([(i / 3).to_u32() for i in 0u64..24], [24])
+    let keys = m.k.permute([1, 0, 2]).take(head, 0)
+    let values = m.v.permute([1, 0, 2]).take(head, 0)
+    if !l.full && n > 1023 {
+        m.k = m.k.slice([n - 1023, 0, 0, n, 8, 128])
+        m.v = m.v.slice([n - 1023, 0, 0, n, 8, 128])
+    }
+    let s = q.permute([1, 0, 2]).matmul(keys.permute([0, 2, 1])).scale(0.08838834764831845f32)
+    let far = arange(past, n, I32).reshape([t, 1]).sub(arange(0, n, I32).reshape([1, n]))
+    let zero = num_as(0.0f32, I32)
+    let last = num_as(1023.0f32, I32)
+    let close = zero.le(far).both(far.le(last))
+    let at = far.max(zero).min(last).reshape([t, 1, n]).broadcast([t, 24, n])
+    let bias = rel.take_along(at, 2).permute([1, 0, 2])
+    let seen = if l.full { zero.le(far) } else { close }
+    let score = pick(seen, s.add(pick(close, bias, num(0.0f32))), num(-1e30f32))
+    let mean = score.softmax_last().matmul(values)
+    let open = score.lse_last().sub(sink).sigmoid()
+    mean.mul(gates.permute([1, 0, 2]).sigmoid()).mul(open).permute([1, 0, 2]).reshape([t, 3072]).rounded()
+}
+
+/// The inputs of the experts are quantized like their weights. These give the numbers that the codes stand for, without the scale
+/// of the row in the case of NVFP4, which the caller puts back.
+priv fn quant_nvfp4(x: Arr, top: Arr, shape: [i32], blocks: [i32]) -> Arr needs { Mlx } {
+    let b = x.reshape(blocks)
+    // One number per row, in the shape of the blocks.
+    let row: Vec<i32> = [if i + 2 < blocks.len() { blocks[i] } else { 1i32 } for i in 0u64..blocks.len()]
+    let whole = top.reshape(row)
+    let enc = num(1536.0f32).div(whole).min(num(HUGE))
+    let dec = num(1.0f32).div(enc)
+    let outer = whole.scale(1.0f32 / 1536.0f32)
+    let m = b.abs().max_last().mul(enc)
+    let made: Vec<Arr> = []
+    let errs: Vec<Arr> = []
+    for f in [1.0f32 / 6.0f32, 0.25f32] {
+        let s = m.scale(f).min(num(448.0f32)).to_fp8().from_fp8()
+        let y = b.mul(num(1.0f32).div(s.mul(dec)).min(num(HUGE)))
+        let a = y.abs()
+        // 0, 0.5, 1, 1.5, 2, 3, 4, 6, the nearest one, with ties to the even code.
+        let v = num(0.0f32)
+        for c in [(0.25f32, 0.5f32, false), (0.75f32, 0.5f32, true), (1.25f32, 0.5f32, false), (1.75f32, 0.5f32, true), (2.5f32, 1.0f32, false), (3.5f32, 1.0f32, true), (5.0f32, 2.0f32, false)] {
+            let over = if c.2 { num(c.0).le(a) } else { num(c.0).lt(a) }
+            v = v.add(over.to(F32).scale(c.1))
+        }
+        let q = pick(y.lt(num(0.0f32)), v.neg(), v).mul(s)
+        made.push(q)
+        errs.push(q.mul(outer).sub(b).abs().sum_last())
+    }
+    pick(errs[1].lt(errs[0]), made[1], made[0]).reshape(shape)
+}
+priv fn quant_mxfp8(x: Arr, shape: [i32], blocks: [i32]) -> Arr needs { Mlx } {
+    let b = x.reshape(blocks)
+    let raw = b.abs().max_last().scale(1.0f32 / 448.0f32).max(num(1e-30f32))
+    // The next power of two.
+    let p = raw.view(U32).add(whole(8388607.0f32)).bits(whole(2139095040.0f32)).view(F32)
+    b.div(p).max(num(-448.0f32)).min(num(448.0f32)).to_fp8().from_fp8().mul(p).reshape(shape)
+}
+
+/// The numbers that the experts of a visit get for the inputs x, with the scale of the row put back.
+pub fn quantized(v: u64, x: Arr, t: i32) -> Arr needs { Mlx } {
+    if visit_layer(v) >= 20 { return quant_mxfp8(x, [t, D], [t, D / 32, 32]) }
+    let top = x.abs().max_last()
+    quant_nvfp4(x, top, [t, D], [t, D / 16, 16]).mul(top.scale(1.0f32 / 1536.0f32))
+}
+
+/// What an NVFP4 product is multiplied with: the scale of the input row and that of the expert.
+priv fn Expert.size(e: Expert, id: Arr, top: Arr, t: i32) -> Arr needs { Mlx } { top.mul(e.amax.take(id, 0).reshape([t, 8, 1])).div(e.den.scale(1536.0f32)) }
+
+/// The sum of 8 of 128 experts per token. An expert is W2 * act(W13 * x), with gate and up channels in turn.
+priv fn experts(l: Layer, x: Arr, t: i32, plain: bool) -> Arr needs { Mlx } {
+    let z = x.matmul(l.router)
+    let id = z.sigmoid().add(l.shift).neg().argsort_last().slice([0, 0, t, 8]).to(U32)
+    let picked = z.take_along(id, 1)
+    let ls = picked.neg().exp().log1p().neg()
+    let gamma = ls.sub(ls.lse_last()).exp().scale(8.0f32).reshape([t, 8, 1])
+    // The scale of a row, which its codes leave out. 1536 undoes the division in `size`.
+    let top = if plain { num(1536.0f32).broadcast([t, 1]) } else { x.abs().max_last() }
+    let qx = if plain { x.reshape([t, 1, 1, D]) } else if l.fp8 { quant_mxfp8(x, [t, 1, 1, D], [t, D / 32, 32]) } else { quant_nvfp4(x, top, [t, 1, 1, D], [t, D / 16, 16]) }
+    let up = gather_qmm(qx, l.up.code, l.up.scale, id, l.fp8).reshape([t, 8, D])
+    let o = (if l.fp8 { up } else { up.mul(l.up.size(id, top.reshape([t, 1, 1]), t)) }).rounded().reshape([t, 8, NE, 2])
+    let gate = o.slice([0, 0, 0, 0, t, 8, NE, 1]).reshape([t, 8, NE])
+    let wide = o.slice([0, 0, 0, 1, t, 8, NE, 2]).reshape([t, 8, NE])
+    let y = gate.scale(0.25f32).tanh().scale(4.0f32).mul(gate.sigmoid()).mul(wide.scale(0.04f32).tanh().scale(25.0f32)).mul(gamma).rounded()
+    let most = if plain { num(1536.0f32).broadcast([t, 8, 1]) } else { y.abs().max_last() }
+    let qy = if plain { y.reshape([t, 8, 1, NE]) } else if l.fp8 { quant_mxfp8(y, [t, 8, 1, NE], [t, 8, NE / 32, 32]) } else { quant_nvfp4(y, most, [t, 8, 1, NE], [t, 8, NE / 16, 16]) }
+    let down = gather_qmm(qy, l.down.code, l.down.scale, id, l.fp8).reshape([t, 8, D])
+    (if l.fp8 { down } else { down.mul(l.down.size(id, most, t)) }).rounded().sum(1).rounded()
+}
+
+priv fn Stream.note(mut s: Stream, v: u64, name: str, a: Arr) { if s.tracing { s.trace.push(("$v.$name", a)) } }
+
+priv fn visit_layer(v: u64) -> u64 { if v < 6 { v } else if v < 42 { 6 + (v - 6) % 12 } else { v - 24 } }
+
+/// One visit on its own, from position 0: the attention output for the inputs of q, k, and v, and the experts' for theirs.
+pub fn Model.alone(m: Model, v: u64, xin: [Arr], min: Arr, t: i32, plain: bool) -> (Arr, Arr) needs { Mlx } fails { MlxError } {
+    let l = m.layers.get_view(visit_layer(v)) ?? fail MlxError { message: "no layer for visit $v" }
+    let fresh = Stream.new()
+    let mem = fresh.mem[v]
+    let wo = attention(l, xin, mut mem, 0, t).matmul(l.wo).rounded()
+    for a in fresh.held() { a.free() }
+    (wo, experts(l, min, t, plain))
+}
+
+/// Runs the tokens as one step and returns the logits of the last one, or of all of them.
+pub fn Model.step(m: Model, mut s: Stream, ids: [u32], all: bool) -> Arr needs { Mlx } fails { MlxError } {
+    let t = ids.len().to_i32()
+    let mark = mlx_mark()
+    let base = unit(m.embed.take(Arr.of_u32(ids, [t]), 0).to(F32)).mul(m.embed_norm).rounded()
+    // The finished blocks of 6 layers, and at the end the running one. The first is the embedding.
+    let stack: Vec<Arr> = [base]
+    // Blocks 2 and 3 of the pass before, and the input mix of layer 6, where every pass starts.
+    let bank: Vec<Arr> = []
+    let start = base
+    let first_in = unit(base).mul(m.layers[0].norms[0]).rounded()
+    let xin: Vec<Arr> = [first_in, first_in, first_in]
+    let hidden = base
+    s.trace.clear()
+    for v in 0u64..VISITS {
+        let l = m.layers.get_view(visit_layer(v)) ?? fail MlxError { message: "no layer for visit $v" }
+        let looped = v >= 18 && v < 42
+        let first = visit_layer(v) % 6 == 0
+        s.note(v, "q", xin[0])
+        s.note(v, "k", xin[1])
+        s.note(v, "v", xin[2])
+        let mem = s.mem[v]
+        let wo = attention(l, xin, mut mem, s.pos, t).matmul(l.wo).rounded()
+        let ca = convolve(wo, mem.ha, l.attn_taps, false, t, D)
+        mem.ha = ca.1
+        let aout = ca.0.add(wo).scale(FIFTH).rounded()
+        let run = if first { aout } else { (stack.pop() ?? base).add(aout) }
+        stack.push(run)
+        let y = mix(stack, l.mlp_query)
+        let min = if looped { blend(y, bank, l.ctrl[3], l.mlp_norm) } else { unit(y).mul(l.mlp_norm).rounded() }
+        let sums = experts(l, min, t, s.plain)
+        let cm = convolve(sums, mem.hm, l.mlp_taps, false, t, D)
+        mem.hm = cm.1
+        s.mem[v] = mem
+        let _old = stack.pop() ?? base
+        stack.push(run.add(cm.0.add(sums).scale(FIFTH).rounded()).rounded())
+        s.note(v, "wo", wo)
+        s.note(v, "aout", aout)
+        s.note(v, "min", min)
+        s.note(v, "mout", sums)
+        if v + 1 == VISITS {
+            hidden = unit(mix(stack, m.out_query)).mul(m.norm).rounded()
+            break
+        }
+        // The inputs of the next visit.
+        let next = visit_layer(v + 1)
+        let nl = m.layers.get_view(next) ?? fail MlxError { message: "no layer for visit ${v + 1}" }
+        let again = next == 6 && v > 6
+        let dest: Vec<Arr> = []
+        if again {
+            bank = [stack[2], stack[3]]
+            stack = [stack[0], stack[1]]
+            dest.push(start)
+        } else {
+            for q in nl.queries { dest.push(mix(stack, q)) }
+            if next == 6 { start = dest[0] }
+        }
+        xin.clear()
+        for i in 0u64..3 {
+            let own = if nl.full { i } else { 0u64 }
+            xin.push(if v + 1 >= 18 && v + 1 < 42 { blend(dest[own], bank, nl.ctrl[i], nl.norms[own]) } else { unit(dest[own]).mul(nl.norms[own]).rounded() })
+        }
+        let live = s.held()
+        for a in stack { live.push(a) }
+        for a in bank { live.push(a) }
+        for a in xin { live.push(a) }
+        for x in s.trace { live.push(x.1) }
+        live.push(start)
+        live.push(base)
+        mlx_sweep(mark, live)
+    }
+    s.note(48, "hidden", hidden)
+    s.pos += ids.len()
+    let from = if all { hidden } else { hidden.slice([t - 1, 0, t, D]) }
+    from.matmul(m.head).slice([0, 0, if all { t } else { 1 }, VOCAB]).scale(1.0f32 / 30.0f32).tanh().scale(30.0f32)
+}
+
+/// Computes a step with its caches, and keeps the caches for the next one.
+pub fn Stream.settle(mut s: Stream, with: [Arr]) needs { Mlx } fails { MlxError } {
+    let list: Vec<Arr> = [a for a in with]
+    for x in s.mem { for a in [x.k, x.v, x.hk, x.hv, x.ha, x.hm] { list.push(a) } }
+    for x in s.trace { list.push(x.1) }
+    eval(list)?
+    for v in 0u64..VISITS {
+        let x = s.mem[v]
+        s.mem[v] = Memory { k: x.k.keep(), v: x.v.keep(), hk: x.hk.keep(), hv: x.hv.keep(), ha: x.ha.keep(), hm: x.hm.keep() }
+    }
+}
+/// Frees the caches of a stream, for instance those before a step, after `settle` has made new ones.
+pub fn Stream.held(s: Stream) -> Vec<Arr> {
+    let out: Vec<Arr> = []
+    for x in s.mem { for a in [x.k, x.v, x.hk, x.hv, x.ha, x.hm] { out.push(a) } }
+    out
+}

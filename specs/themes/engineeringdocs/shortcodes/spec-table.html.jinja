@@ -1,0 +1,124 @@
+{#- The spec table.
+
+    The rows come from `all_pages`: each page of the model `attrs.model`, in
+    the order of its URL, which starts with the identifier. A page of the
+    model `tracker` (a section index) is never a row.
+
+    - The identifier comes from the file name, with the rules of the
+      nav-label partial: `f012-...` gives F012, `0002-...` gives ADR-0002,
+      `PROJ-4665-...` gives PROJ-4665.
+      When the title starts with the identifier (`F012: ...`,
+      `PROJ-4665 — ...`), the table removes that part.
+    - `summary` shows the `scope` field, else the `lead` of the page.
+    - A `fixed_in` value that starts with `https://` links to itself.
+      Other text stays text.
+    - A text value can have code in backticks. The `inline` macro writes it
+      as `<code>`.
+    - The Status cell starts with the state word, and a `Progress:` line is
+      a `<p>` that starts with `<strong>`. So tracker-tables.js gives them a
+      badge and a meter, as it does for a table written by hand.
+
+    The output is one raw-HTML block with no blank line, so the markdown
+    pipeline leaves it alone, and the `<p>` lines stay direct children of
+    the page content, where tracker-tables.js looks for them.
+-#}
+{#- Accent has no markdown filter, and the leads carry the
+    text of the hand tables, so `inline` also writes `[text](url)` as a
+    link and `**text**` as bold. `code` writes backticks as <code>. -#}
+{%- macro code(value) -%}
+{%- for part in (value or "") | string | split("`") -%}
+{%- if loop.index is even %}<code>{{ part }}</code>{% else %}{{ part }}{% endif -%}
+{%- endfor -%}
+{%- endmacro -%}
+{%- macro emph(value) -%}
+{%- for part in (value or "") | string | split("**") -%}
+{%- if loop.index is even %}<strong>{{ code(part) }}</strong>{% else %}{{ code(part) }}{% endif -%}
+{%- endfor -%}
+{%- endmacro -%}
+{%- macro inline(value) -%}
+{%- set chunks = (value or "") | string | split("[") | list -%}
+{{- emph(chunks[0]) -}}
+{%- for chunk in chunks[1:] -%}
+{%- set pair = chunk | split("](", 1) | list -%}
+{%- set target = (pair[1] | split(")", 1) | list) if pair | length == 2 else [] -%}
+{%- if target | length == 2 and " " not in target[0] -%}<a href="{{ target[0] }}">{{ emph(pair[0]) }}</a>{{ emph(target[1]) }}
+{%- else -%}[{{ emph(chunk) }}
+{%- endif -%}
+{%- endfor -%}
+{%- endmacro -%}
+{%- macro spec_id(p) -%}
+{%- set seg = p.url | split("/") | list | last -%}
+{%- set parts = seg | split("-") | list -%}
+{%- set digits = "0123456789" -%}
+{%- if parts | length > 1 -%}
+  {%- if (parts[0] | length) in [4, 5] and (parts[0][:1] | lower) in "abcdefghijklmnopqrstuvwxyz" and parts[0][1:2] in digits and (parts[0][1:2] | length) == 1 -%}{{ parts[0] | upper }}
+  {%- elif (parts[0] | length) == 4 and parts[0][:1] in digits and (parts[0][:1] | length) == 1 -%}ADR-{{ parts[0] }}
+  {%- elif (parts[1] | length) in [3, 4, 5] and parts[1][:1] in digits and (parts[1][:1] | length) == 1 -%}{{ parts[0] | upper }}-{{ parts[1] }}
+  {%- endif -%}
+{%- endif -%}
+{%- endmacro -%}
+{%- set labels = {"proposed": "Proposed", "open": "Open", "in_progress": "In Progress", "done": "Done", "resolved": "Resolved", "superseded": "Superseded", "historical": "Historical", "reference": "Reference", "draft": "Draft", "research": "Research", "accepted": "Accepted", "rejected": "Rejected", "deprecated": "Deprecated", "investigating": "Investigating", "diagnosed": "Diagnosed", "workaround": "Workaround", "wont_fix": "Won't fix"} -%}
+{%- set heads = {"id": "ID", "title": "Title", "status": "Status", "priority": "Priority", "summary": "What it covers", "affects": "Affects", "fixed_in": "Fixed In", "date": "Date", "owner": "Owner", "complexity": "Complexity", "result": "Result"} -%}
+{%- set defaults = {"feature": ["id", "title", "status", "priority"], "bug": ["id", "summary", "status", "priority", "affects"], "epic": ["id", "title", "status", "summary"]} -%}
+{%- set columns = attrs.columns or defaults[attrs.model] or ["id", "title", "status", "summary"] -%}
+{%- set rows = namespace(items=[]) -%}
+{%- set sections = {"feature": "/features/", "bug": "/bugs/", "epic": "/epics/", "decision": "/decisions/"} -%}
+{#- Only the pages of the section folder of the model: a mounted page can carry the same model name. -#}
+{%- for p in all_pages | selectattr("model", "equalto", attrs.model) | selectattr("url", "startingwith", sections[attrs.model]) | sort(attribute="url") -%}
+{%- set c = p.custom or {} -%}
+{%- if (not attrs.states or c.state in attrs.states) and (not attrs.unset or not c.state) -%}
+{%- set rows.items = rows.items + [p] -%}
+{%- endif -%}
+{%- endfor -%}
+{%- if rows.items -%}
+<table class="spec-table"><thead><tr>
+{%- for col in columns %}<th class="col-{{ col }}">{{ heads[col] }}</th>{% endfor -%}
+</tr></thead><tbody>
+{%- for p in rows.items -%}
+{%- set c = p.custom or {} -%}
+{%- set id = spec_id(p) | trim -%}
+<tr>
+{%- for col in columns -%}
+<td class="col-{{ col }}">
+{%- if col == "id" -%}<a href="{{ p.url }}">{{ id or (p.url | split("/") | list | last) }}</a>
+{%- elif col == "title" -%}
+{%- set title = c.short_title or p.nav_title or p.title -%}
+{%- set norm = title | lower | replace("-", "") | replace(" ", "") | replace("_", "") -%}
+{%- set idn = id | lower | replace("-", "") -%}
+{%- if id and norm[:(idn | length)] == idn and (title[:(id | length)] | lower) == (id | lower) -%}{{ inline(title[(id | length):] | trim(" :-—–")) }}
+{%- else -%}{{ inline(title) }}
+{%- endif -%}
+{%- elif col == "status" -%}{{ labels[c.state] | default(c.state | default("")) }}
+{%- elif col == "priority" -%}{{ (c.priority or "") | capitalize }}
+{%- elif col == "summary" -%}{{ inline(p.lead or c.scope or "") }}
+{%- elif col == "fixed_in" -%}
+{%- set fixed = (c.fixed_in or "") | string -%}
+{%- if fixed is startingwith "https://" -%}<a href="{{ fixed }}">{{ fixed }}</a>
+{%- else -%}{{ inline(fixed) }}
+{%- endif -%}
+{%- elif col == "date" -%}{{ p.date or "" }}
+{%- else -%}{{ inline(c[col]) }}
+{%- endif -%}
+</td>
+{%- endfor -%}
+</tr>
+{%- endfor -%}
+</tbody></table>
+{%- if attrs.progress -%}
+{%- set closed = ["done", "resolved", "accepted"] -%}
+{%- set order = ["in_progress", "investigating", "diagnosed", "workaround", "open", "proposed", "draft", "research", "reference", "superseded", "historical", "rejected", "deprecated", "wont_fix"] -%}
+{%- set n = namespace(done=0, unset=0, text="") -%}
+{%- for p in rows.items if ((p.custom or {}).state or "") in closed %}{% set n.done = n.done + 1 %}{% endfor -%}
+{%- for p in rows.items if not (p.custom or {}).state %}{% set n.unset = n.unset + 1 %}{% endfor -%}
+<p><strong>Progress: {{ n.done }}/{{ rows.items | length }} done</strong>
+{%- for s in order -%}
+{%- set k = namespace(n=0) -%}
+{%- for p in rows.items if ((p.custom or {}).state or "") == s %}{% set k.n = k.n + 1 %}{% endfor -%}
+{%- if k.n %}, {{ k.n }} {{ labels[s] | lower }}{% endif -%}
+{%- endfor -%}
+{%- if n.unset %}, {{ n.unset }} not set{% endif -%}
+</p>
+{%- endif -%}
+{%- else -%}
+<p class="spec-table-empty">{{ attrs.empty | default("None.") }}</p>
+{%- endif -%}

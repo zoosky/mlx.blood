@@ -1,0 +1,103 @@
+name: Feature
+description: >-
+  A proposed or in-progress feature -- motivation, scope, acceptance
+  criteria, and lifecycle status. Lives under content/features/ in the fNNN
+  namespace.
+
+# Built-in frontmatter (title, status, date, author, lead, tags, menu, ...) is
+# validated by accent's core and must NOT be declared here -- model validation
+# only sees custom fields, so a declared built-in would report perpetually
+# "missing". Declare custom fields only.
+
+# Page identity: an optional stable uid plus a human alias matching the
+# filename prefix. Set `alias:` in frontmatter to make a page addressable by
+# that label (e.g. from computed `via` queries).
+uid:
+  required: false
+alias:
+  grammar: "f{number:3}{alpha}"
+  scope: global
+  renumber: retire
+  allocation: local
+
+fields:
+  state:
+    type: enum
+    values:
+      [
+        proposed,
+        open,
+        in_progress,
+        done,
+        resolved,
+        superseded,
+        historical,
+        reference,
+      ]
+    required: false
+    label: Status
+    description: >-
+      Lifecycle status. Independent of the page's publish status (the
+      built-in `status` field). `proposed` (under consideration) and `open`
+      (accepted but not yet started) are distinct early states; `reference`
+      marks notes that live in the namespace but are not lifecycle features.
+  # The priority of the work, the same level as the prose **Priority:** line.
+  # The engineeringdocs section navigation shows it as a pill at the start of each
+  # row (CRIT, HIGH, MED, LOW), and the spec-table component as a column.
+  # The same scale is in feature.yaml, bug.yaml, and the map
+  # `priority_meaning` in themes/engineeringdocs/templates/partials/section-nav.
+  # Change them together.
+  priority:
+    type: enum
+    values: [critical, high, medium, low]
+    required: false
+    label: Priority
+  complexity:
+    type: enum
+    values: [low, medium, high]
+    required: false
+    label: Estimated Complexity
+  epic:
+    type: string
+    required: false
+    label: Epic
+    description: >-
+      The epic this feature belongs to. Use the epic page's alias (e.g. "e001")
+      so the epic's computed counts include this feature.
+  dependencies:
+    type: list
+    items: { type: string }
+    required: false
+    label: Dependencies
+    default: []
+    description: Feature/bug IDs this feature depends on, or empty for none.
+  acceptance:
+    type: list
+    items:
+      type: object
+      fields:
+        text: { type: string, required: true }
+        done: { type: boolean, default: false }
+    required: false
+    label: Acceptance Criteria
+    default: []
+  file_refs:
+    type: list
+    items: { type: string }
+    required: false
+    label: Source References
+    default: []
+  related:
+    type: list
+    items: { type: string }
+    required: false
+    label: Related Pages
+    default: []
+
+# Flat feature spec: fNNN[-letter]-slug.md (e.g. f001-lorem-ipsum.md).
+# To name features after tracker tickets instead, change the pattern, for
+# example to "{enum:PROJ}-{number:4}{alpha}-{slug}.md", and remove `alias`.
+filename:
+  file:
+    pattern: "f{number:3}{alpha}-{slug}.md"
+    description: Feature spec, f + 3-digit number + optional letter + slug.

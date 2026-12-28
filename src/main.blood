@@ -1,0 +1,203 @@
+/// Inkling 2 Mini on Apple Silicon through MLX's C API. The gates are those of the experiment that this began as, see README.md.
+///   mlx-blood bridge       gate 1: a matrix product on the GPU against the CPU
+///   mlx-blood decode DIR   gate 2: expert matrices that MLX decodes, against a decoder on the CPU
+///   mlx-blood trace DIR IDS OUT [plain] [SPLIT]
+///                      gate 3: writes the arrays of every visit and the logits of all positions into the directory OUT, as f32.
+///                      IDS is a file with a JSON list of tokens. The tokens from SPLIT on run one by one, over the caches.
+///   mlx-blood visits DIR REF T [plain [precise]]
+///                      gate 3: every visit on its own, on the inputs that a trace of T tokens in REF has. Writes V.wo1 and V.mout1.
+///                      With precise, nothing is rounded to bfloat16 on the way.
+///   mlx-blood inputs REF T
+///                      the inputs of the experts in REF as the probe quantizes them. Writes V.quant.
+///   mlx-blood generate DIR IDS N [plain]
+///                      gate 4: N greedy tokens, with their time
+namespace mlx
+
+priv fn say(text: str) needs { std.sys.Stdio } fails { MlxError } {
+    try { std.sys.Stdio.write_out(std.bytes.of_str("$text\n"))? } catch { std.sys.IoError { .. } => fail MlxError { message: "cannot write to stdout" } }
+}
+
+/// Whole numbers small enough that every product and sum is exact, so the two results must be equal.
+priv fn bridge() needs { Mlx, std.sys.Stdio } fails { MlxError } {
+    let n: u64 = 64
+    let a: Vec<f32> = [((i * 7 + 3) % 17).to_f32() - 8.0f32 for i in 0u64..n * n]
+    let b: Vec<f32> = [((i * 5 + 1) % 13).to_f32() - 6.0f32 for i in 0u64..n * n]
+    let got = Arr.of_f32(a, [64, 64]).matmul(Arr.of_f32(b, [64, 64])).floats(n * n)?
+    let wrong: u64 = 0
+    for i in 0u64..n {
+        for j in 0u64..n {
+            let want = 0.0f32
+            for k in 0u64..n { want += a[i * n + k] * b[k * n + j] }
+            if got[i * n + j] != want { wrong += 1 }
+        }
+    }
+    say("device ${mlx_device()}")?
+    say("bridge: $wrong of ${n * n} values differ from the CPU")?
+    if wrong > 0 { fail MlxError { message: "gate 1 failed" } }
+    // An error of MLX must come back as an error and not end the process.
+    let bad = zeros([2, 3], F32).matmul(zeros([2, 3], F32))
+    let caught = try {
+        eval([bad])?
+        "nothing"
+    } catch { MlxError { message } => message }
+    say("a bad product reports: $caught")?
+}
+
+priv fn decode(dir: str) needs { Mlx, std.sys.Fs, std.sys.Stdio } fails { MlxError } {
+    let w = Weights.open(dir)?
+    for layer in [0u64, 13, 20, 23] {
+        for part in ["w13", "w2"] {
+            for expert in [0u64, 77] { say(check_decode(w, layer, part, expert)?)? }
+        }
+    }
+}
+
+priv fn read_ids(path: str) -> Vec<u32> needs { std.sys.Fs } fails { MlxError } {
+    try {
+        let out: Vec<u32> = []
+        let raw = std.sys.Fs.read(path)?
+        let c = std.json.Cursor.new(raw)
+        while c.next_elem()? is .Some(x) { out.push(x.as_u64()?.to_u32()) }
+        if out.len() == 0 { fail MlxError { message: "$path has no tokens" } }
+        out
+    } catch {
+        std.sys.IoError { .. } => fail MlxError { message: "cannot read $path" },
+        std.json.Bad { .. } => fail MlxError { message: "$path is not a JSON list of numbers" },
+        MlxError { message } => fail MlxError { message },
+    }
+}
+
+priv fn save(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { MlxError } {
+    try { std.sys.Fs.write(path, bytes)? } catch { std.sys.IoError { .. } => fail MlxError { message: "cannot write $path" } }
+}
+
+/// The most tokens of one step. A step is one lazy graph, so all of its intermediate results can be alive at the same time.
+const CHUNK: u64 = 256
+
+/// Runs a step and frees what the step made, except the caches and the logits, which the caller frees.
+priv fn advance(m: Model, mut s: Stream, ids: [u32], all: bool, out: str) -> Arr needs { Mlx, std.sys.Fs } fails { MlxError } {
+    let mark = mlx_mark()
+    let old = s.held()
+    let logits = m.step(mut s, ids, all)?
+    s.settle([logits])?
+    for a in old { a.free() }
+    for x in s.trace {
+        let width: u64 = 2304
+        save("$out/${x.0}.f32", x.1.to(F32).bytes(ids.len() * width, 4)?)?
+    }
+    let kept = logits.keep()
+    mlx_release(mark)
+    kept
+}
+
+priv fn trace(dir: str, ids: [u32], out: str, plain: bool, split: u64) needs { Mlx, std.sys.Fs, std.sys.Stdio } fails { MlxError } {
+    let m = Model.open(Weights.open(dir)?)?
+    let s = Stream.new()
+    s.plain = plain
+    s.tracing = split == ids.len() && split <= CHUNK
+    let logits: Vec<u8> = []
+    let at: u64 = 0
+    while at < ids.len() {
+        let end = if at < split { std.num.min(at + CHUNK, split) } else { at + 1 }
+        let a = advance(m, mut s, ids[at..end], true, out)?
+        logits.append_cloned(a.bytes((end - at) * 200058, 4)?)
+        a.free()
+        at = end
+    }
+    save("$out/logits.f32", logits)?
+    say("${ids.len()} tokens, $split in the first step, peak ${mlx_peak() / 1_000_000} MB")?
+}
+
+priv fn inputs(at: str, t: u64) needs { Mlx, std.sys.Fs, std.sys.Stdio } fails { MlxError } {
+    for v in 0u64..VISITS {
+        let mark = mlx_mark()
+        let raw = try { std.sys.Fs.read("$at/$v.min.f32")? } catch { std.sys.IoError { .. } => fail MlxError { message: "cannot read $at/$v.min.f32" } }
+        save("$at/$v.quant.f32", quantized(v, Arr.of_bytes(raw, [t.to_i32(), 2304], F32), t.to_i32()).bytes(t * 2304, 4)?)?
+        mlx_release(mark)
+    }
+    say("$VISITS visits")?
+}
+
+priv fn visits(dir: str, at: str, t: u64, plain: bool, precise: bool) needs { Mlx, std.sys.Fs, std.sys.Stdio } fails { MlxError } {
+    let m = Model.open(Weights.open(dir)?)?
+    mlx_precise(precise)
+    for v in 0u64..VISITS {
+        let mark = mlx_mark()
+        let x: Vec<Arr> = []
+        for name in ["q", "k", "v", "min"] {
+            let raw = try { std.sys.Fs.read("$at/$v.$name.f32")? } catch { std.sys.IoError { .. } => fail MlxError { message: "cannot read $at/$v.$name.f32" } }
+            x.push(Arr.of_bytes(raw, [t.to_i32(), 2304], F32))
+        }
+        let out = m.alone(v, x[0..3], x[3], t.to_i32(), plain)?
+        save("$at/$v.wo1.f32", out.0.bytes(t * 2304, 4)?)?
+        save("$at/$v.mout1.f32", out.1.bytes(t * 2304, 4)?)?
+        mlx_release(mark)
+    }
+    say("$VISITS visits")?
+}
+
+priv fn number(text: str) -> u64 fails { MlxError } { std.text.parse_u64(text) ?? fail MlxError { message: "$text is not a number" } }
+priv fn ms(from: u64, to: u64) -> f64 { (to - from).to_f64() / 1e6f64 }
+
+priv fn generate(dir: str, ids: [u32], count: u64, plain: bool) needs { Mlx, std.sys.Fs, std.sys.Stdio } fails { MlxError } {
+    let t0 = std.perf.now_ns()
+    let m = Model.open(Weights.open(dir)?)?
+    let s = Stream.new()
+    s.plain = plain
+    let t1 = std.perf.now_ns()
+    say("load ${ms(t0, t1)} ms, ${mlx_active() / 1_000_000} MB")?
+    let made: Vec<u32> = []
+    let last = (ids.len() - 1) / CHUNK * CHUNK
+    for i in 0u64..last / CHUNK { advance(m, mut s, ids[i * CHUNK..(i + 1) * CHUNK], false, "")?.free() }
+    let next: Vec<u32> = [id for id in ids[last..ids.len()]]
+    let t2 = t1
+    while made.len() < count {
+        let logits = advance(m, mut s, next, false, "")?
+        let mark = mlx_mark()
+        let id = logits.argmax_last().words(1)?[0]
+        mlx_release(mark)
+        logits.free()
+        if made.len() == 0 { t2 = std.perf.now_ns() }
+        made.push(id)
+        if id == 200006 { break }
+        next = [id]
+    }
+    let t3 = std.perf.now_ns()
+    let steps = made.len() - 1
+    say("prompt ${ids.len()} tokens in ${ms(t1, t2)} ms")?
+    if steps > 0 { say("$steps tokens after the first in ${ms(t2, t3)} ms, ${steps.to_f64() * 1000.0f64 / ms(t2, t3)} per second")? }
+    say("peak ${mlx_peak() / 1_000_000} MB")?
+    let text = ""
+    for x in made { text = if text == "" { "$x" } else { "$text, $x" } }
+    say("[$text]")?
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let args = std.os.args()
+    provide { Mlx } {
+        try {
+            mlx_open()?
+            match if args.len() > 0 { args[0].clone() } else { "" } {
+                "bridge" => bridge()?
+                "decode" if args.len() == 2 => decode(args[1])?
+                "trace" if args.len() >= 4 => {
+                    let ids = read_ids(args[2])?
+                    let plain = args.len() > 4 && args[4] == "plain"
+                    let split = if args.len() > 5 { number(args[5])? } else { ids.len() }
+                    if split == 0 || split > ids.len() { fail MlxError { message: "SPLIT is not in the tokens" } }
+                    trace(args[1], ids, args[3], plain, split)?
+                }
+                "visits" if args.len() >= 4 => visits(args[1], args[2], number(args[3])?, args.len() > 4 && args[4] == "plain", args.len() > 5 && args[5] == "precise")?
+                "inputs" if args.len() == 3 => inputs(args[1], number(args[2])?)?
+                "generate" if args.len() >= 4 => generate(args[1], read_ids(args[2])?, number(args[3])?, args.len() > 4 && args[4] == "plain")?
+                _ => fail MlxError { message: "usage: mlx-blood bridge | decode DIR | trace DIR IDS OUT [plain] [SPLIT] | visits DIR REF T [plain [precise]] | inputs REF T | generate DIR IDS N [plain]" }
+            }
+            0
+        } catch {
+            MlxError { message } => {
+                std.sys.Stdio.eprintln("error: $message")
+                1
+            }
+        }
+    }
+}

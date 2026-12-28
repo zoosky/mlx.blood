@@ -1,0 +1,78 @@
+# Component manifest for spec-table.
+#
+# It draws a table of the specs of one model from their frontmatter, so an
+# index page needs no hand edit when a spec changes. The template reads
+# `all_pages`, as the recent-posts component of Accent CMS does.
+#
+#   {% spec-table model="feature" progress=true /%}
+#   {% spec-table model="bug" states=["open", "in_progress"] /%}
+#   {% spec-table model="decision" columns=["id", "title", "status", "summary"] /%}
+#   {% spec-table model="epic" unset=true empty="Every spec has a state." /%}
+#
+# The rows are in the order of the URL, which starts with the identifier.
+# A page of the model `tracker` (a section index) is never a row.
+name: spec-table
+description: A table of the specs of one model, from their frontmatter.
+context: [all_pages]
+params:
+  - name: model
+    type: enum
+    values:
+      - feature
+      - bug
+      - epic
+      - decision
+    required: true
+    description: The model of the specs in the table.
+  - name: states
+    type: list
+    items:
+      type: enum
+      values:
+        - proposed
+        - open
+        - in_progress
+        - done
+        - resolved
+        - superseded
+        - historical
+        - reference
+        - draft
+        - research
+        - accepted
+        - rejected
+        - deprecated
+        - investigating
+        - diagnosed
+        - workaround
+        - wont_fix
+    required: false
+    description: >-
+      Show only the specs with one of these values of `state`. Omit to show
+      the specs in all states.
+  - name: unset
+    type: boolean
+    required: false
+    description: Show only the specs without a `state`.
+  - name: columns
+    type: list
+    items:
+      type: enum
+      values: [id, title, status, priority, summary, affects, fixed_in, date, owner, complexity, result]
+    required: false
+    description: >-
+      The columns, in order. `title` is the `short_title` field, else the title,
+      without the ID. `summary` is the `lead` of the page, else its `scope`
+      field. The default for a feature is id, title, status, and priority;
+      for a bug id, summary, status, priority, and affects; for the other
+      models id, title, status, and summary.
+  - name: progress
+    type: boolean
+    required: false
+    description: >-
+      Add a "Progress: a/b done" line under the table. The engineeringdocs script
+      tracker-tables.js gives the line a meter.
+  - name: empty
+    type: string
+    required: false
+    description: The text to show when no spec matches. Defaults to "None.".

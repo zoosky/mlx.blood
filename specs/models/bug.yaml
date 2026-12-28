@@ -1,0 +1,79 @@
+name: Bug
+description: >-
+  A locally-filed defect or finding under content/bugs/ in the bNNN namespace --
+  symptom, repro, and fix status. Listed in the Open and Closed tabs of the section navigation and in
+  the spec-table of bugs/index.md.
+
+# Built-in fields (title, status, date, tags, menu, ...) are validated by
+# accent's core; declare custom fields only.
+
+# Page identity (accent 0.28): an optional stable uid plus a human alias
+# matching the filename prefix. Set `alias:` in frontmatter to make a page
+# addressable by that label (e.g. from computed `via` queries).
+uid:
+  required: false
+alias:
+  grammar: "b{number:3}{alpha}"
+  scope: global
+  renumber: retire
+  allocation: local
+
+fields:
+  state:
+    type: enum
+    values: [open, in_progress, done, resolved, superseded, historical]
+    required: false
+    label: Status
+    description: >-
+      Lifecycle status, mirroring the prose **Status:** line. Uses the canonical
+      vocabulary shared across spec models (In Progress / Done / Resolved /
+      Superseded / Historical) with `open` as the bug-domain initial state (the
+      counterpart to `draft`/`proposed` in the other models). The section
+      navigation groups the bugs: `open` and `in_progress` bugs are under
+      Open; `done`, `resolved`, `superseded`, and `historical` bugs are
+      under Closed. A bug without a state is under Open, as "not set".
+  # The priority of the work, the same level as the prose **Priority:** line.
+  # The engineeringdocs section navigation shows it as a pill at the start of each
+  # row (CRIT, HIGH, MED, LOW), and the spec-table component as a column.
+  # The same scale is in feature.yaml, bug.yaml, and the map
+  # `priority_meaning` in themes/engineeringdocs/templates/partials/section-nav.
+  # Change them together.
+  priority:
+    type: enum
+    values: [critical, high, medium, low]
+    required: false
+    label: Priority
+  affects:
+    type: string
+    required: false
+    label: Affects
+    description: Platforms, or areas affected, e.g. "All" or "Windows only".
+  epic:
+    type: string
+    required: false
+    label: Epic
+    description: ID of the epic this bug belongs to, e.g. "e001".
+  fixed_in:
+    type: string
+    required: false
+    label: Fixed In
+    description: PR link or version that resolved the bug, e.g. "PR #724".
+  file_refs:
+    type: list
+    items: { type: string }
+    required: false
+    label: Source References
+    default: []
+  related:
+    type: list
+    items: { type: string }
+    required: false
+    label: Related Pages
+    default: []
+
+# Flat bug report: bNNN[-letter]-slug.md (e.g. b001-lorem-ipsum.md).
+# `{alpha}` accepts an optional sub-letter; bugs are all 3-digit.
+filename:
+  file:
+    pattern: "b{number:3}{alpha}-{slug}.md"
+    description: Bug report, b + 3-digit number + optional letter + slug.

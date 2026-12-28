@@ -1,0 +1,39 @@
+{#- The summary of the spec models.
+
+    Each row is one model: the entries of `attrs.rows`,
+    each with its `model`, its `title`, and an optional `href`. The
+    columns count the specs by `state`:
+
+    - Done: done, resolved, accepted.
+    - In Progress: in_progress, investigating, diagnosed, workaround.
+    - Open: open, proposed, draft, research.
+    - Not set: no `state` in the frontmatter.
+    - Total: all, so superseded, historical, rejected, deprecated,
+      wont_fix, and reference count only here.
+
+    The output is one raw-HTML block with no blank line, so the markdown
+    pipeline leaves it alone. tracker-tables.js aligns the count columns.
+-#}
+{%- set sections = {"feature": "/features/", "bug": "/bugs/", "epic": "/epics/", "decision": "/decisions/"} -%}
+{%- set sum = namespace(done=0, in_progress=0, waiting=0, unset=0, all=0) -%}
+<table class="spec-summary"><thead><tr><th>Specs</th><th>Done</th><th>In Progress</th><th>Open</th><th>Not set</th><th>Total</th></tr></thead><tbody>
+{%- for r in attrs.rows -%}
+{%- set n = namespace(done=0, in_progress=0, waiting=0, unset=0, all=0) -%}
+{%- for p in all_pages | selectattr("model", "equalto", r.model) | selectattr("url", "startingwith", sections[r.model]) -%}
+{%- set state = (p.custom or {}).state or "" -%}
+{%- set n.all = n.all + 1 -%}
+{%- if state in ["done", "resolved", "accepted"] %}{% set n.done = n.done + 1 -%}
+{%- elif state in ["in_progress", "investigating", "diagnosed", "workaround"] %}{% set n.in_progress = n.in_progress + 1 -%}
+{%- elif state in ["open", "proposed", "draft", "research"] %}{% set n.waiting = n.waiting + 1 -%}
+{%- elif not state %}{% set n.unset = n.unset + 1 -%}
+{%- endif -%}
+{%- endfor -%}
+<tr><td>{% if r.href %}<a href="{{ r.href }}">{{ r.title }}</a>{% else %}{{ r.title }}{% endif %}</td><td>{{ n.done }}</td><td>{{ n.in_progress }}</td><td>{{ n.waiting }}</td><td>{{ n.unset }}</td><td>{{ n.all }}</td></tr>
+{%- set sum.done = sum.done + n.done -%}
+{%- set sum.in_progress = sum.in_progress + n.in_progress -%}
+{%- set sum.waiting = sum.waiting + n.waiting -%}
+{%- set sum.unset = sum.unset + n.unset -%}
+{%- set sum.all = sum.all + n.all -%}
+{%- endfor -%}
+<tr><td><strong>Total</strong></td><td><strong>{{ sum.done }}</strong></td><td><strong>{{ sum.in_progress }}</strong></td><td><strong>{{ sum.waiting }}</strong></td><td><strong>{{ sum.unset }}</strong></td><td><strong>{{ sum.all }}</strong></td></tr>
+</tbody></table>

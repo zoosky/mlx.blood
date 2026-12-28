@@ -1,0 +1,85 @@
+/// Gate 2: the expert weights as MLX decodes them, against a decoder on the CPU that follows the definition of the formats.
+///
+/// NVFP4: a byte has two E2M1 codes, the first one in the low bits, and 16 codes share an E4M3 scale. MXFP8: a byte is an E4M3
+/// number, and 32 share a power of two, 2^(byte - 127).
+namespace mlx
+
+/// S.EEEE.MMM with bias 7. This model has no NaN codes.
+priv fn e4m3(b: u32) -> f32 {
+    let e = (b >> 3) & 15
+    let m = (b & 7).to_f32()
+    let v = if e == 0 { m * std.f32.exp2(-9.0f32) } else { (8.0f32 + m) * std.f32.exp2(e.to_f32() - 10.0f32) }
+    if b & 128 != 0 { -v } else { v }
+}
+/// S.EE.M with bias 1: 0, 0.5, 1, 1.5, 2, 3, 4, 6.
+priv fn e2m1(c: u32) -> f32 {
+    let sizes: [f32; 8] = [0.0f32, 0.5f32, 1.0f32, 1.5f32, 2.0f32, 3.0f32, 4.0f32, 6.0f32]
+    let v = sizes[c & 7]
+    if c & 8 != 0 { -v } else { v }
+}
+
+/// The matrix of one expert, `rows` outputs of `cols` inputs.
+pub fn cpu_decode(codes: [u8], scales: [u8], rows: u64, cols: u64, fp8: bool) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for r in 0u64..rows {
+        for c in 0u64..cols {
+            let i = r * cols + c
+            if fp8 {
+                out.push(e4m3(codes[i].to_u32()) * std.f32.exp2(scales[r * (cols / 32) + c / 32].to_f32() - 127.0f32))
+            } else {
+                let code = (codes[i / 2].to_u32() >> (4 * (i % 2)).to_u32()) & 15
+                out.push(e2m1(code) * e4m3(scales[r * (cols / 16) + c / 16].to_u32()))
+            }
+        }
+    }
+    out
+}
+
+/// What the numbers of an expert are multiplied with: its largest weight over the denominator. MXFP8 has no such scale.
+priv fn f32s(b: [u8]) -> Vec<f32> {
+    [std.f32.from_bits(b[4 * i].to_u32() | (b[4 * i + 1].to_u32() << 8) | (b[4 * i + 2].to_u32() << 16) | (b[4 * i + 3].to_u32() << 24)) for i in 0u64..b.len() / 4]
+}
+
+pub fn check_decode(w: Weights, layer: u64, part: str, expert: u64) -> str needs { Mlx, std.sys.Fs } fails { MlxError } {
+    let fp8 = layer >= 20
+    let rows: u64 = 2304
+    let cols: u64 = if part == "w13" { 2304 } else { 1152 }
+    let n = "model.llm.layers.$layer.mlp.experts.${part}_weight"
+    let codes = w.raw_at(n, expert)?
+    let scales = w.raw_at("${n}_scale", expert)?
+    let want = cpu_decode(codes, scales, rows, cols, fp8)
+    let mark = mlx_mark()
+    let group: u64 = if fp8 { 32 } else { 16 }
+    let code_row = codes.len() / rows
+    let a = Arr.of_bytes(codes, [rows.to_i32(), code_row.to_i32()], U8).view(U32)
+    let s = Arr.of_bytes(scales, [rows.to_i32(), (cols / group).to_i32()], U8)
+    let got = dequantize(a, s, fp8).floats(rows * cols)?
+    // The product through the packed form, which is what the model runs, for one input with small whole numbers.
+    let x: Vec<f32> = [((i * 7 + 3) % 17).to_f32() - 8.0f32 for i in 0u64..cols]
+    let one = gather_qmm(Arr.of_f32(x, [1, 1, cols.to_i32()]), a.reshape([1, rows.to_i32(), (code_row / 4).to_i32()]), s.reshape([1, rows.to_i32(), (cols / group).to_i32()]), Arr.of_u32([0], [1]), fp8)
+    let y = one.floats(rows)?
+    let wrong: u64 = 0
+    let top = 0.0f32
+    for i in 0u64..rows * cols {
+        if got[i] != want[i] { wrong += 1 }
+        top = std.num.max(top, want[i].abs())
+    }
+    let worst = 0.0f64
+    for r in 0u64..rows {
+        let sum = 0.0f64
+        let size = 0.0f64
+        for c in 0u64..cols {
+            let t = want[r * cols + c].to_f64() * x[c].to_f64()
+            sum += t
+            size += t.abs()
+        }
+        worst = std.num.max(worst, (y[r].to_f64() - sum).abs() / std.num.max(size, 1e-30f64))
+    }
+    mlx_release(mark)
+    let scale = if fp8 { "" } else {
+        let amax = f32s(w.raw("${n}_amax")?)[expert]
+        let den = f32s(w.raw("${n}_outer_scale_denominator")?)[0]
+        ", largest number $top, denominator $den, amax $amax"
+    }
+    "layer $layer $part expert $expert ${if fp8 { "mxfp8" } else { "nvfp4" }}: $wrong of ${rows * cols} values differ, product off by at most $worst of the sum of sizes$scale"
+}

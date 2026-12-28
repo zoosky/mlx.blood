@@ -1,0 +1,52 @@
+name: Glossary Term
+description: >-
+  One domain term of the glossary under content/glossary/terms/. The glossary fixes
+  one name per concept, so requirements, use cases, test cases and code use the
+  same word. One document per term, named gNNN-term: its id, then the term in
+  kebab-case. The
+  page title is the term, the `definition` field is the table's Definition
+  column, and `avoid` is its Avoid column. The page body is optional and holds
+  notes that do not fit the definition.
+
+# Built-in fields (title, menu, template, ...) are validated by accent's core;
+# declare custom fields only. The title is the Term: the preferred name, in the
+# singular, as the business says it. One page per concept; never define a term
+# twice.
+
+uid:
+  required: false
+
+fields:
+  definition:
+    type: text
+    required: true
+    label: Definition
+    description: >-
+      One or two sentences that tell this concept apart from its neighbours (a
+      Guest is not necessarily the person who made the Reservation). Never uses
+      a word of any Avoid list.
+  avoid:
+    type: list
+    items: { type: string }
+    required: false
+    label: Avoid
+    default: []
+    description: >-
+      Synonyms that must not be used for this concept; empty when there are
+      none. List a word only when it would be ambiguous or misleading. Never
+      list a word the specifications need in another sense: an attribute or
+      column label, another term of the glossary, or a word of the screens and
+      documents the project already has.
+  related:
+    type: list
+    items: { type: string }
+    required: false
+    label: Related Terms
+    default: []
+    description: File names (without .md) of terms that a reader of this one should also know.
+
+# One file per term: the term as a kebab-case slug, for example g001-theme.md.
+filename:
+  file:
+    pattern: "g{number:3}-{slug}.md"
+    description: Glossary term, g + 3-digit number + term in lowercase kebab-case.

@@ -1,0 +1,97 @@
+{# Renders a modeled page's custom fields (models/*.yaml) as a compact
+   "field rail" beneath the page title: status badges, meta pills, a scope
+   line, dependency / related ID chips (resolved to their local page), a
+   collapsible source-references block, and an acceptance checklist.
+
+   Pages without a `model:` binding have an empty `page.custom`, so the whole
+   block collapses to nothing -- safe to include on every page. Field names
+   match the models in models/. #}
+
+{# Resolve a feature/bug/epic/... ID (e.g. "f042", "b034") to its local page
+   via the prebuilt `idx` lookup (leading-ID-token -> url), falling back to an
+   inert code chip. `idx` comes from `page_ref_index()` -- built once per page
+   render so this is an O(1) lookup, not a per-ref scan of every page. #}
+{# A pill value (affects, fixed_in, ...) writes each `...`
+   span as <code>, as the spec tables do. #}
+{% macro ref_chip(ref, idx) %}
+  {%- set url = idx[ref] -%}
+  {%- if url -%}<a class="model-ref" href="{{ url }}">{{ ref }}</a>
+  {%- else -%}<code class="model-ref model-ref--unresolved">{{ ref }}</code>{%- endif -%}
+{% endmacro %}
+
+{% if page.custom %}
+  {% if page.custom.definition %}
+  {# Glossary term (model `glossary`): definition callout, words to avoid, related terms. #}
+  <div class="glossary-term-page">
+    <p class="glossary-definition">{{ page.custom.definition }}</p>
+    {% if page.custom.avoid %}
+    <p class="glossary-avoid"><span class="glossary-label">Avoid</span>
+      {% for word in page.custom.avoid %}<span class="glossary-chip glossary-chip--avoid">{{ word }}</span>{% endfor %}
+    </p>
+    {% endif %}
+    {% if page.custom.related %}
+    <p class="glossary-related"><span class="glossary-label">See also</span>
+      {% for slug in page.custom.related %}
+      {% for other in pages if (other.url | split("/") | list | last) == slug and (other.url | split("/") | list)[:3] == ["", "glossary", "terms"] %}<a class="glossary-chip" href="{{ other.url }}">{{ other.title }}</a>{% endfor %}
+      {% endfor %}
+    </p>
+    {% endif %}
+  </div>
+  {% endif %}
+  {% set ref_index = page_ref_index() %}
+  {% set badge_keys = ["state", "priority", "edition", "complexity"] %}
+  {% set pill_keys = ["owner", "epic", "target", "affects", "fixed_in", "version"] %}
+
+  {% set ns = namespace(has_meta = false) %}
+  {% for k in badge_keys if page.custom[k] %}{% set ns.has_meta = true %}{% endfor %}
+  {% for k in pill_keys if page.custom[k] %}{% set ns.has_meta = true %}{% endfor %}
+
+  {% if ns.has_meta %}
+  <div class="model-fields" role="group" aria-label="Document metadata">
+    {% for key in badge_keys if page.custom[key] %}
+    <span class="model-badge is-{{ page.custom[key] }}">{{ page.custom[key] | replace("_", " ") }}</span>
+    {% endfor %}
+    {% for key in pill_keys if page.custom[key] %}
+    <span class="model-pill"><span class="model-pill__label">{{ key | replace("_", " ") }}</span> {% for part in page.custom[key] | string | split("`") %}{% if loop.index is even %}<code>{{ part }}</code>{% else %}{{ part }}{% endif %}{% endfor %}</span>
+    {% endfor %}
+  </div>
+  {% endif %}
+
+  {% if page.custom.scope %}
+  <p class="model-scope"><span class="model-scope__label">Scope</span> {{ page.custom.scope }}</p>
+  {% endif %}
+
+  {% if page.custom.dependencies %}
+  <p class="model-refs"><span class="model-refs__label">Depends on</span>
+    {% for ref in page.custom.dependencies %}{{ ref_chip(ref, ref_index) }}{% if not loop.last %} {% endif %}{% endfor %}
+  </p>
+  {% endif %}
+
+  {% if page.custom.file_refs %}
+  <details class="model-source-refs">
+    <summary>Source references</summary>
+    <ul>
+      {% for ref in page.custom.file_refs %}
+      <li><code>{{ ref }}</code></li>
+      {% endfor %}
+    </ul>
+  </details>
+  {% endif %}
+
+  {% if page.custom.acceptance %}
+  <details class="model-acceptance" open>
+    <summary>Acceptance criteria</summary>
+    <ul class="model-acceptance__list">
+      {% for item in page.custom.acceptance %}
+      <li class="{% if item.done %}is-done{% endif %}">{{ item.text | default(item) }}</li>
+      {% endfor %}
+    </ul>
+  </details>
+  {% endif %}
+
+  {% if page.custom.related and not page.custom.definition %}
+  <p class="model-refs"><span class="model-refs__label">Related</span>
+    {% for ref in page.custom.related %}{{ ref_chip(ref, ref_index) }}{% if not loop.last %} {% endif %}{% endfor %}
+  </p>
+  {% endif %}
+{% endif %}

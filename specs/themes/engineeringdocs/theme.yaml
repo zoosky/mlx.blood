@@ -1,0 +1,37 @@
+name: EngineeringDocs
+description: Documentation theme for spec-driven work (decisions, epics, features, bugs, glossary)
+version: "0.1.0"
+author: Accent CMS
+license: MIT
+
+# Follows the devdocs theme of Accent CMS, with these parts:
+#
+# - Live counts: partials/computed-summary, css/tracker-summary,
+#   js/tracker-tables. models/tracker.yaml declares the counts.
+# - Open and Done tabs with priority pills: partials/section-nav,
+#   js/section-nav.
+# - Generated index tables: shortcodes/spec-table and
+#   shortcodes/spec-summary, used as Markdoc tags in the section indexes.
+# - partials/nav-label puts the ID of the file name in front of each label.
+# - glossary-index.html.jinja and js/glossary-filter.js draw the glossary.
+#
+# To add a spec model, add its section folder to the `sections` map of
+# shortcodes/spec-table and shortcodes/spec-summary, its name to the `model`
+# enum of their manifests, and its subject to models/tracker.yaml.
+assets:
+  css:
+    - css/engineeringdocs.css
+    # The Live counts panel and the tracker-table enhancements.
+    - css/tracker-summary.css
+  js:
+    - js/search-keys.js
+
+# The theme declares components in shortcodes/.
+#
+# - spec-table and spec-summary draw the index tables of the sections from
+#   the frontmatter of the specs.
+# - A theme that declares one component must implement the canonical set,
+#   or `accent validate` fails. The canonical components (accordion,
+#   breadcrumb, button, callout, card, image, tab, tabs, tag) are copies of
+#   the starter theme of Accent CMS. engineeringdocs.css does not
+#   style them.

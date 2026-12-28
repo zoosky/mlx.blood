@@ -1,0 +1,15 @@
+Package {
+    name: "mlx"
+    src: "."
+    entry: "mlx.main"
+    caps: [.Env, .Fs, .Stdio]
+    ffi: Ffi {
+        symbols: ["mp_*"]
+        macos: Link {
+            c_sources: ["mlx_shim.c"]
+            c_flags: ["-std=gnu23", "-O2", "-Wall", "-Wextra", "-Werror", "-I/opt/homebrew/include"]
+            libs: ["mlxc"]
+            ld_flags: ["-L/opt/homebrew/lib", "-Wl,-rpath,/opt/homebrew/lib"]
+        }
+    }
+}

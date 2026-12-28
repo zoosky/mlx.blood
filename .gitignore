@@ -1,0 +1,10 @@
+# Build outputs
+.blood/
+/mlx-blood
+*.o
+
+# Work directory of the checks
+/work/
+
+__pycache__/
+.DS_Store

@@ -1,0 +1,13 @@
+# Local caches generated at runtime.
+.media-cache/
+.diagram-cache/
+
+# Build artefacts: `accent build` output and its incremental build manifest.
+output/
+.accent/
+
+# Admin shell scratch directory: audit log, future scratch state.
+.admin/
+
+# `accent package` output.
+dist/

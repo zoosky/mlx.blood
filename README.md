@@ -1,0 +1,54 @@
+# mlx.blood
+
+Runs Inkling 2 Mini on Apple Silicon. The model is written in [Blood](https://github.com/anomalyco/blood) as array operations, and [MLX](https://github.com/ml-explore/mlx) runs them on the GPU through its C API.
+
+It is an early version: greedy text for one prompt at a time, with token IDs in and out. It has no tokenizer, chat, server, or sampling.
+
+## Build
+
+Needs a Mac with Apple Silicon, Blood 0.0.26, and Homebrew. The model takes about 22 GB of memory.
+
+```sh
+brew install mlx-c
+blood build mlx.main --release -o mlx-blood
+./mlx-blood bridge    # a matrix product on the GPU against the CPU
+```
+
+`src/package.blood` expects Homebrew in `/opt/homebrew`.
+
+## Run
+
+`M` is the snapshot directory of `thinkingmachines/Inkling-2-Mini` in the Hugging Face cache.
+
+```sh
+./mlx-blood generate $M check/ids/p0.json 32
+```
+
+This prints the time and the new token IDs. `blood_cpp tokenize` of llama.blood makes the IDs of a prompt. All commands are listed at the top of `src/main.blood`.
+
+## Source
+
+| File | Content |
+| --- | --- |
+| `src/mlx_shim.c` | A thin C layer over mlx-c, with general array operations only |
+| `src/array.blood` | Arrays in Blood, over the shim |
+| `src/weights.blood` | Reads the safetensors file |
+| `src/model.blood` | The model |
+| `src/decode.blood` | A decoder of the expert weights on the CPU, to check MLX |
+| `check/` | Comparisons with other implementations, see its README |
+| `specs/` | Goals, decisions, and results |
+
+## Specs
+
+Run `cd specs && accent serve` and open <https://127.0.0.1:4431>. `accent validate` checks the pages, and `accent new --path content/features feature "Title"` adds one (see `accent new --help`).
+
+## State
+
+- Compared with the `transformers` implementation, the logits differ no more than that implementation differs from itself when its input is disturbed slightly. This was measured without the quantization of the expert inputs, which `transformers` does not have.
+- With that quantization, which is the default here, 3 of 5 prompts give the same 32 tokens as Ollama. The others part because of rounding.
+- 9 to 11 tokens per second on an M3 Ultra, against 42 to 69 in Ollama.
+- Positions from 8,192 on are not tested.
+
+---
+
+The specs are made with [Accent CMS](https://accentcms.dev).

@@ -1,0 +1,45 @@
+# Checks
+
+These scripts compare `mlx-blood` with the `transformers` implementation, with Ollama, and with the quantizer of `fouroversix`. The results are in `specs/content/features/f001-forward-pass.md`.
+
+They need about 50 GB of free memory, so do not run `mlx-blood` at the same time as a `ref*.py` script. All of them run in a work directory with the scripts and the token files in `w/`:
+
+```sh
+mkdir -p work && cd work && mkdir -p w && cp ../check/*.py ../check/ids/*.json w/
+uv venv --python 3.13 ref && uv pip install --python ref/bin/python transformers==5.27.1 torch==2.16.0 numpy safetensors accelerate jinja2
+PY=ref/bin/python; P=../mlx-blood; M=/path/to/the/model/snapshot; export HF_HUB_OFFLINE=1
+```
+
+| Token file | Content |
+| --- | --- |
+| `ids19` | The first prompt with its chat format |
+| `ids1294`, `ids300` | The README of `llama.blood` as a user message, and the first 300 tokens of that |
+| `pN`, `oN`, `fN` | The 5 prompts, Ollama's tokens with their lead, and both in one list |
+
+```sh
+# Gates 1 and 2
+$P bridge; $P decode $M
+
+# Gate 3: every visit alone, and the quantized inputs of the experts
+$PY w/ref32.py $M w/ids300.json r300
+$P visits $M r300 300 plain;         $PY w/visits.py r300
+$P visits $M r300 300 plain precise; $PY w/visits.py r300
+$P inputs r300 300; $PY w/quant.py r300 300 FOUROVERSIX_SOURCE/src; $PY w/quant.py r300 300 FOUROVERSIX_SOURCE/src kernel
+
+# The whole model, against the reference and against the noise of the reference. The same with ids1294, where ref.py makes r1294.
+mkdir -p p300; $P trace $M w/ids300.json p300 plain; $PY w/bins.py p300 r300
+$PY w/ref_noise.py $M w/ids300.json n300 notrace;    $PY w/bins.py n300 r300
+$PY w/ref.py $M w/ids1294.json r1294 notrace
+mkdir -p s1294; $P trace $M w/ids1294.json s1294 plain 1250; $PY w/bins.py s1294 r1294
+
+# Gate 4. prompts.py asks Ollama again and overwrites pN and oN. forced_ids.py then makes fN.
+$PY w/prompts.py $M . LLAMA_BLOOD; $PY w/forced_ids.py $M
+for n in 0 1 2 3 4; do $P generate $M w/p$n.json 32 > w/g$n.txt; $P generate $M w/p$n.json 32 plain > w/h$n.txt; done; $PY w/tokens.py $M .
+$PY w/ref_forced.py $M x x
+for n in 0 1 2 3 4; do
+    L=$($PY -c "import json; print(len(json.load(open('w/p$n.json'))))"); mkdir -p fp$n fq$n sp$n sq$n
+    $P trace $M w/f$n.json fp$n plain;    $P trace $M w/f$n.json fq$n quant
+    $P trace $M w/f$n.json sp$n plain $L; $P trace $M w/f$n.json sq$n quant $L
+done
+$PY w/forced.py; $PY w/pairs.py
+```

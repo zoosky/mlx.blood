@@ -1,0 +1,109 @@
+{# Default page template for engineeringdocs theme.
+   Renders markdown content with breadcrumbs, sticky TOC sidebar, and prev/next navigation.
+   On desktop/iPad the TOC floats as a sticky sidebar. On mobile it collapses inline.
+   Also serves as fallback for unrecognized template names. #}
+{% extends "base.html.jinja" %}
+
+{% block content %}
+{% from "partials/nav-label.html.jinja" import nav_label %}
+<div class="page-layout{% if page.toc %} has-toc{% endif %}">
+
+    <article class="page-main">
+        {% if page.breadcrumbs %}
+        <nav class="breadcrumbs" aria-label="Breadcrumb">
+            {% for crumb in page.breadcrumbs %}
+                <a href="{{ crumb.url }}">{{ nav_label(crumb) }}</a>
+                <span aria-hidden="true">/</span>
+            {% endfor %}
+            <span aria-current="page">{{ nav_label(page) }}</span>
+        </nav>
+        {% endif %}
+
+        <h1>{{ nav_label(page, true, true) }}</h1>
+        {% if page.modified_date %}
+        <p class="page-meta">Last modified: {{ page.modified_date }}</p>
+        {% endif %}
+
+        {% if page.parent %}
+        <a href="{{ page.parent.url }}" class="back-link">&larr; {{ nav_label(page.parent) }}</a>
+        {% endif %}
+
+        {# Custom model fields (models/*.yaml) for typed pages. Collapses
+           to nothing on unmodeled pages. #}
+        {% include "partials/model-fields.html.jinja" %}
+
+        {# The model's computed values -- an epic's live
+           feature counts, a tracker's corpus-wide groupings -- as a panel of
+           summary cards, computed from frontmatter on every request.
+           Collapses to nothing on pages without computed values. #}
+        {% include "partials/computed-summary.html.jinja" %}
+
+        {# TOC inline fallback for mobile — hidden on desktop via CSS #}
+        {% if page.toc %}
+        <details class="toc toc-mobile">
+            <summary class="toc-heading">On this page</summary>
+            <ul>
+            {% for entry in page.toc %}
+                <li class="toc-level-{{ entry.level }}">
+                    <a href="#{{ entry.id }}">{{ entry.text }}</a>
+                </li>
+            {% endfor %}
+            </ul>
+        </details>
+        {% endif %}
+
+        <div class="content">
+            {{ page.content | safe }}
+        </div>
+
+        {# A section index whose pages carry a state lists them
+           in the Open and Done tabs of the section navigation; the listing
+           here would repeat it. A page with a spec-table component lists its
+           pages in that table. See docs.html.jinja. #}
+        {% set listing = namespace(stateful=false) %}
+        {% if (page.url | split("/") | list | length) <= 2 %}
+        {% for child in page.children if child.custom and child.custom.state %}{% set listing.stateful = true %}{% endfor %}
+        {% endif %}
+        {% if page.children and not listing.stateful and 'class="spec-table' not in page.content %}
+        <h2>Pages</h2>
+        <ul class="docs-listing">
+        {% for child in page.children %}
+            <li>
+                <h3><a href="{{ child.url }}">{{ nav_label(child) }}</a></h3>
+                {% if child.lead %}<p class="lead">{{ child.lead }}</p>{% endif %}
+            </li>
+        {% endfor %}
+        </ul>
+        {% endif %}
+
+        {% if page.prev or page.next %}
+        <nav class="page-nav" aria-label="Page navigation">
+            {% if page.prev %}
+            <a href="{{ page.prev.url }}" class="nav-prev">&larr; {{ nav_label(page.prev) }}</a>
+            {% endif %}
+            {% if page.next %}
+            <a href="{{ page.next.url }}" class="nav-next">{{ nav_label(page.next) }} &rarr;</a>
+            {% endif %}
+        </nav>
+        {% endif %}
+    </article>
+
+    {% if page.toc %}
+    <aside class="page-toc-sidebar" aria-label="Table of contents">
+        {# Collapsible to one line; the state is remembered by assets/js/collapse-state.js. #}
+        <details class="toc toc-collapsible" data-collapse-key="toc" open>
+            <summary class="toc-heading">On this page</summary>
+            <ul>
+            {% for entry in page.toc %}
+                <li class="toc-level-{{ entry.level }}">
+                    <a href="#{{ entry.id }}">{{ entry.text }}</a>
+                </li>
+            {% endfor %}
+            </ul>
+        </details>
+        {% include "partials/recent-documents.html.jinja" %}
+    </aside>
+    {% endif %}
+
+</div>
+{% endblock %}

@@ -1,0 +1,38 @@
+---
+title: "Inkling 2 Mini on MLX"
+uid: 01a2bea9-330b-7758-bc05-85fa3a6fe768
+alias: "e001"
+state: "in_progress"
+date: 2026-12-28
+lead: "From a verified forward pass that takes token IDs to a program you can talk to."
+related: ["f001", "f002", "f003", "f004", "f005"]
+---
+
+## Problem
+
+Inkling 2 Mini runs in llama.blood only on NVIDIA GPUs. mlx.blood runs it on a Mac, but so far as an experiment: token IDs in, token IDs out, one prompt at a time, at 9 to 11 tokens per second.
+
+## Target
+
+`mlx-blood` takes text and answers with text, at a speed that is pleasant to use, and its output stays within the noise of the reference.
+
+## Features
+
+| Feature | Role |
+| --- | --- |
+| F001 | The forward pass. Done, and the base for the rest |
+| F002 | Text in and out, so that the program can be used at all |
+| F003 | Checks that run without the 50 GB reference, so that later changes are safe |
+| F004 | Speed |
+| F005 | Contexts beyond 8,192 tokens |
+
+F003 comes before F004, because work on speed changes the code that the checks protect.
+
+## Not planned yet
+
+Sampling, a server, several agents on one prompt, the drafter, tools, vision, and thinking levels other than off.
+
+## Risks
+
+- **MLX is a 240 MB dependency** with a C API that can change between versions. Homebrew updates it without asking.
+- **No complete reference.** No implementation that runs on a Mac is known to quantize the expert inputs and to show its logits for comparison.
