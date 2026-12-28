@@ -1,0 +1,70 @@
+/// The quantization of the expert inputs, as Metal functions. MLX has no operation for it, and written as array operations it was the
+/// largest part of a token. quant_tests.blood has that form and compares the two.
+namespace mlx
+
+/// x >= 0 as the nearest E4M3 number up to 448, with ties to the even code.
+priv const E4M3: str = r#"
+#pragma METAL fp contract(off)
+inline float e4m3(float x) {
+    x = min(x, 448.0f);
+    if (x < 0.015625f) return rint(x * 512.0f) * (1.0f / 512.0f);
+    float p = as_type<float>(as_type<uint>(x) & 0x7f800000u);
+    return rint(x / p * 8.0f) * 0.125f * p;
+}
+// 0, 0.5, 1, 1.5, 2, 3, 4, 6, the nearest one, with ties to the even code.
+inline float e2m1(float a) {
+    if (a <= 1.75f) return a < 1.75f ? rint(a * 2.0f) * 0.5f : 2.0f;
+    return a <= 2.5f ? 2.0f : a < 3.5f ? 3.0f : a <= 5.0f ? 4.0f : 6.0f;
+}
+"#
+
+/// One thread for a block of 16. It multiplies and adds in the order of `quant_nvfp4` in ink.cuh of llama.blood, because that decides
+/// near ties. in0 is [rows, columns], and in1 has the largest size of every row.
+priv const NVFP4: str = r#"
+    uint2 at = thread_position_in_grid.xy;
+    size_t from = size_t(at.y) * in0_shape[1] + at.x * 16;
+    const device float *x = in0 + from;
+    device float *o = out + from;
+    float whole = in1[at.y];
+    float enc = min(1536.0f / whole, 3.4e38f), dec = 1.0f / enc, outer = whole * (1.0f / 1536.0f), m = 0;
+    for (int i = 0; i < 16; i++) m = max(m, fabs(x[i]));
+    const float part[2] = {1.0f / 6.0f, 0.25f};
+    float made[2][16], err[2];
+    for (int k = 0; k < 2; k++) {
+        float s = e4m3(m * (enc * part[k])), inv = min(1.0f / (s * dec), 3.4e38f);
+        float e[16];
+        for (int i = 0; i < 16; i++) {
+            float y = x[i] * inv, v = e2m1(fabs(y));
+            made[k][i] = (y < 0 ? -v : v) * s;
+            e[i] = fabs(made[k][i] * outer - x[i]);
+        }
+        for (int n = 8; n > 0; n /= 2) for (int i = 0; i < n; i++) e[i] = e[2 * i] + e[2 * i + 1];
+        err[k] = e[0];
+    }
+    int best = err[1] < err[0] ? 1 : 0;
+    for (int i = 0; i < 16; i++) o[i] = made[best][i];
+"#
+
+/// One thread for a block of 32, which shares the next power of two.
+priv const MXFP8: str = r#"
+    uint2 at = thread_position_in_grid.xy;
+    size_t from = size_t(at.y) * in0_shape[1] + at.x * 32;
+    const device float *x = in0 + from;
+    float m = 0;
+    for (int i = 0; i < 32; i++) m = max(m, fabs(x[i]));
+    float p = as_type<float>((as_type<uint>(max(m * (1.0f / 448.0f), 1e-30f)) + 0x7fffffu) & 0x7f800000u);
+    for (int i = 0; i < 32; i++) {
+        float y = x[i] / p, v = e4m3(fabs(y));
+        out[from + i] = (y < 0 ? -v : v) * p;
+    }
+"#
+
+/// The numbers that the codes of x stand for, in the given shape. x is read as `rows` rows of `cols` numbers, and `top` has the largest
+/// size of each. The scale of the row, top / 1536, is left out.
+pub fn quant_nvfp4(x: Arr, top: Arr, rows: i32, cols: i32, shape: [i32]) -> Arr needs { Mlx } {
+    kernel("quant_nvfp4", E4M3, NVFP4, [x.reshape([rows, cols]), top.reshape([rows])], shape, [cols / 16, rows])
+}
+/// The same for MXFP8, where nothing is left out.
+pub fn quant_mxfp8(x: Arr, rows: i32, cols: i32, shape: [i32]) -> Arr needs { Mlx } {
+    kernel("quant_mxfp8", E4M3, MXFP8, [x.reshape([rows, cols])], shape, [cols / 32, rows])
+}

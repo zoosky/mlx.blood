@@ -58,6 +58,7 @@ The CUDA kernels round to bfloat16 after most products, and so does `rounded()` 
 
 ## Pitfalls
 
+- The order of additions and multiplications in the quantizer decides near ties. Follow `ink.cuh` of llama.blood.
 - Tap order: the static taps of SWA layers and of the two outer convolutions have the oldest token first. All taps in FULL layers, static and dynamic, have the newest first.
 - The model is very sensitive. A change of 0.4% in the embedding moves some logits a lot, see [F001](/features/f001-forward-pass). Compare with the noise floor, not with zero.
 - The files of a Hugging Face cache are symbolic links. Take the size from the open file.

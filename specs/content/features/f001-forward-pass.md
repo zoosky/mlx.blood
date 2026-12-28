@@ -32,6 +32,8 @@ The last acceptance item is open on purpose: 3 of 5 prompts are identical, and t
 
 All runs: 2026-12-28, Apple M3 Ultra with 96 GB, Blood 0.0.26, mlx-c 0.8.0, MLX 0.33.0, `transformers` 5.27.1 with torch 2.16.0. `M` is the snapshot directory of the model. `check/README.md` has every command in order. The comparison scripts were not run again after the code moved here; `bridge` and one prompt were, with the same tokens.
 
+These are the results of the first version. [F004](/features/f004-speed) changed the quantization of the expert inputs. Since then 1 of the 5 prompts is identical, and the logits are closer to the reference.
+
 ## Results
 
 ### Gate 1, pass
@@ -66,7 +68,7 @@ So the operations are right. What remains in the experts is consistent with the 
 
 The quantization of the expert inputs is not part of the reference, so it was compared with the PyTorch code of `fouroversix` 1.0.5, the library whose rule the model file names (`check/quant.py`). On the same inputs:
 
-- NVFP4: 855 of 1,900,800 blocks differ. With the multiplications in the order of the CUDA kernels, 219 differ, and in all of them both choices have the same error.
+- NVFP4: 855 of 1,900,800 blocks differ. With its multiplications in the order that the probe used, 219 differ, and in all of them both choices have the same error. That order was not quite the one of the CUDA kernels. F004 corrected it.
 - MXFP8: 0 of 2,764,800 values differ from a separate implementation of the format. `fouroversix` has no code for this one.
 
 The whole model, with the logits of all positions compared:

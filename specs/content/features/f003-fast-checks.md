@@ -22,7 +22,7 @@ related: ["e001", "0003"]
 
 ## Overview
 
-The checks in `check/` need Python, torch, `transformers`, about 50 GB of memory, and several minutes. Nobody runs that after every change. The project has no `blood test` yet.
+The checks in `check/` need Python, torch, `transformers`, about 50 GB of memory, and several minutes. Nobody runs that after every change. `blood test` covers only the quantizer of the expert inputs so far.
 
 ## Design notes
 

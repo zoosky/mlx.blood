@@ -17,6 +17,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 blood check
 blood build mlx.main --release -o mlx-blood
 ./mlx-blood bridge                  # needs no model
+blood test                          # needs the GPU, no model
 cd specs && accent validate         # after changes to the specs
 cd specs && accent serve            # https://127.0.0.1:4431
 cd specs && accent new --path content/features feature "Title"   # also bug, epic, decision, glossary; see accent new --help

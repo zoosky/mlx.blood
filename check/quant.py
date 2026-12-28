@@ -6,10 +6,10 @@ for name in ['fouroversix','fouroversix.quantize','fouroversix.quantize.pytorch'
     m=types.ModuleType(name); m.__path__=[src+'/'+name.replace('.','/')]; sys.modules[name]=m
 from fouroversix.quantize.pytorch.reference import quantize_to_fp4
 from fouroversix.utils import ScaleRule
-if len(sys.argv)>4:  # any 4th argument: the scale computed in the order of the CUDA kernels, largest * (1536/row) * (1/6 or 1/4)
+if len(sys.argv)>4:  # any 4th argument: the scale computed in the order of the CUDA kernels, largest * ((1536/row) * (1/6 or 1/4))
     import fouroversix.quantize.pytorch.reference as R
     def kernel_order(b,amax,*,scale_rule,scale_expansion_factor=None):
-        enc=torch.tensor(1536.0)/amax; s=(b.abs().amax(-1)*enc*torch.tensor(0.25 if scale_expansion_factor else 1/6)).clamp(max=448).to(torch.float8_e4m3fn)
+        enc=torch.tensor(1536.0)/amax; s=(b.abs().amax(-1)*(enc*torch.tensor(0.25 if scale_expansion_factor else 1/6))).clamp(max=448).to(torch.float8_e4m3fn)
         return torch.where(s.float()[:,None]!=0,b*(1/((1/enc)*s.float()[:,None])),0),s
     R.quantize_to_nvfp4=kernel_order
 L=lambda v,n: torch.from_numpy(np.fromfile(f'{ref}/{v}.{n}.f32','<f4').copy()).view(T,-1)

@@ -1,0 +1,83 @@
+/// The Metal functions of quant.blood against the same rules written as array operations. Needs a GPU, and no model.
+namespace mlx
+
+priv fn ops_nvfp4(x: Arr, top: Arr, shape: [i32], blocks: [i32]) -> Arr needs { Mlx } {
+    let b = x.reshape(blocks)
+    // One number per row, in the shape of the blocks.
+    let row: Vec<i32> = [if i + 2 < blocks.len() { blocks[i] } else { 1i32 } for i in 0u64..blocks.len()]
+    let whole = top.reshape(row)
+    let enc = num(1536.0f32).div(whole).min(num(3.4e38f32))
+    let dec = num(1.0f32).div(enc)
+    let outer = whole.scale(1.0f32 / 1536.0f32)
+    let m = b.abs().max_last()
+    let made: Vec<Arr> = []
+    let errs: Vec<Arr> = []
+    for f in [1.0f32 / 6.0f32, 0.25f32] {
+        let s = m.mul(enc.scale(f)).min(num(448.0f32)).to_fp8().from_fp8()
+        let y = b.mul(num(1.0f32).div(s.mul(dec)).min(num(3.4e38f32)))
+        let a = y.abs()
+        // 0, 0.5, 1, 1.5, 2, 3, 4, 6, the nearest one, with ties to the even code.
+        let v = num(0.0f32)
+        for c in [(0.25f32, 0.5f32, false), (0.75f32, 0.5f32, true), (1.25f32, 0.5f32, false), (1.75f32, 0.5f32, true), (2.5f32, 1.0f32, false), (3.5f32, 1.0f32, true), (5.0f32, 2.0f32, false)] {
+            let over = if c.2 { num(c.0).le(a) } else { num(c.0).lt(a) }
+            v = v.add(over.to(F32).scale(c.1))
+        }
+        let q = pick(y.lt(num(0.0f32)), v.neg(), v).mul(s)
+        made.push(q)
+        // Pairs of neighbours, then pairs of those, as the kernel adds.
+        let e = q.mul(outer).sub(b).abs()
+        for n in [8i32, 4, 2, 1] { e = e.reshape([blocks[0], blocks[1], n, 2]).sum(3) }
+        errs.push(e)
+    }
+    pick(errs[1].lt(errs[0]), made[1], made[0]).reshape(shape)
+}
+priv fn ops_mxfp8(x: Arr, shape: [i32], blocks: [i32]) -> Arr needs { Mlx } {
+    let b = x.reshape(blocks)
+    let raw = b.abs().max_last().scale(1.0f32 / 448.0f32).max(num(1e-30f32))
+    // The next power of two.
+    let p = raw.view(U32).add(whole(8388607.0f32)).bits(whole(2139095040.0f32)).view(F32)
+    b.div(p).max(num(-448.0f32)).min(num(448.0f32)).to_fp8().from_fp8().mul(p).reshape(shape)
+}
+
+/// Numbers of very different sizes, rounded to bfloat16 as the model has them, which makes ties common. Some blocks are all 0.
+priv fn sample(seed: u64, rows: i32, cols: i32) -> Arr needs { Mlx } {
+    let state = seed * 7919 + 17
+    let v: Vec<f32> = []
+    for i in 0u64..(rows * cols).to_u64() {
+        state = (state * 1103515245 + 12345) % 2147483648
+        let size = std.f32.exp2(((i / 16 * 5 + seed) % 23).to_f32() - 14.0f32)
+        v.push(if i / 16 % 11 == 3 { 0.0f32 } else { ((state / 65536 % 2001).to_f32() - 1000.0f32) / 1000.0f32 * size })
+    }
+    Arr.of_f32(v, [rows, cols]).rounded()
+}
+priv fn differ(a: Arr, b: Arr, n: u64) -> u64 needs { Mlx } fails { MlxError } {
+    let x = a.floats(n)?
+    let y = b.floats(n)?
+    let wrong: u64 = 0
+    for i in 0u64..n { if x[i] != y[i] { wrong += 1 } }
+    wrong
+}
+
+test "nvfp4 inputs equal the array operations" (seed: u64) {
+    provide { Mlx } {
+        mlx_open()?
+        let x = sample(seed, 9, 2304)
+        let top = x.abs().max_last()
+        assert differ(quant_nvfp4(x, top, 9, 2304, [9, 2304]), ops_nvfp4(x, top, [9, 2304], [9, 144, 16]), 20736)? == 0
+    }
+}
+test "mxfp8 inputs equal the array operations" (seed: u64) {
+    provide { Mlx } {
+        mlx_open()?
+        let x = sample(seed, 9, 2304)
+        assert differ(quant_mxfp8(x, 9, 2304, [9, 2304]), ops_mxfp8(x, [9, 2304], [9, 72, 32]), 20736)? == 0
+    }
+}
+test "a row of zeros stays zero" {
+    provide { Mlx } {
+        mlx_open()?
+        let x = zeros([2, 32], F32)
+        assert differ(quant_nvfp4(x, x.max_last(), 2, 32, [2, 32]), x, 64)? == 0
+        assert differ(quant_mxfp8(x, 2, 32, [2, 32]), x, 64)? == 0
+    }
+}

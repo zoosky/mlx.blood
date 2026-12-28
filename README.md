@@ -12,6 +12,7 @@ Needs a Mac with Apple Silicon, Blood 0.0.26, and Homebrew. The model takes abou
 brew install mlx-c
 blood build mlx.main --release -o mlx-blood
 ./mlx-blood bridge    # a matrix product on the GPU against the CPU
+blood test            # needs the GPU, but no model
 ```
 
 `src/package.blood` expects Homebrew in `/opt/homebrew`.
@@ -34,6 +35,7 @@ This prints the time and the new token IDs. `blood_cpp tokenize` of llama.blood 
 | `src/array.blood` | Arrays in Blood, over the shim |
 | `src/weights.blood` | Reads the safetensors file |
 | `src/model.blood` | The model |
+| `src/quant.blood` | The quantization of the expert inputs, as Metal functions |
 | `src/decode.blood` | A decoder of the expert weights on the CPU, to check MLX |
 | `check/` | Comparisons with other implementations, see its README |
 | `specs/` | Goals, decisions, and results |
@@ -45,8 +47,8 @@ Run `cd specs && accent serve` and open <https://127.0.0.1:4431>. `accent valida
 ## State
 
 - Compared with the `transformers` implementation, the logits differ no more than that implementation differs from itself when its input is disturbed slightly. This was measured without the quantization of the expert inputs, which `transformers` does not have.
-- With that quantization, which is the default here, 3 of 5 prompts give the same 32 tokens as Ollama. The others part because of rounding.
-- 9 to 11 tokens per second on an M3 Ultra, against 42 to 69 in Ollama.
+- With that quantization, which is the default here, 1 of 5 prompts gives the same 32 tokens as Ollama. The others part at close choices, where rounding decides.
+- About 14 tokens per second on an M3 Ultra, against 42 to 69 in Ollama.
 - Positions from 8,192 on are not tested.
 
 ---

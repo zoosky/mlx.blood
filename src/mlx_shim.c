@@ -182,6 +182,48 @@ uint64_t mp_gather_qmm(uint64_t x, uint64_t w, uint64_t scales, uint64_t index, 
     RET(mlx_gather_qmm(&r, at(x), at(w), at(scales), none, none, at(index), true, none_int, none_int, mode(fp8), none, false, gpu));
 }
 
+// A Metal function that the caller brings as text: the body in source, and what stands before it in header. Its inputs are in0, in1,
+// and so on, and its output is out, as f32. The grid has columns and rows. The name stands for the text, which is read once.
+uint64_t mp_kernel(const uint8_t *name, size_t name_len, const uint8_t *header, size_t header_len, const uint8_t *source, size_t source_len,
+                   const uint64_t *in, size_t n, const int32_t *shape, size_t dims, const int32_t *grid, size_t grid_dims) {
+    static struct { char name[32]; mlx_fast_metal_kernel kernel; } made[32];
+    static size_t count;
+    char key[32];
+    if (grid_dims != 2 || n > 8 || name_len >= sizeof key) BAD("mp_kernel: bad arguments");
+    memcpy(key, name, name_len);
+    key[name_len] = 0;
+    size_t k = 0;
+    while (k < count && strcmp(made[k].name, key)) k++;
+    if (k == count) {
+        if (count == sizeof made / sizeof made[0]) BAD("mp_kernel: too many functions");
+        char *h = strndup((const char *)header, header_len), *s = strndup((const char *)source, source_len);
+        if (!h || !s) abort();
+        mlx_vector_string ins = mlx_vector_string_new(), outs = mlx_vector_string_new_value("out");
+        for (size_t i = 0; i < n; i++) mlx_vector_string_append_value(ins, (char[]){'i', 'n', (char)('0' + i), 0});
+        made[k].kernel = mlx_fast_metal_kernel_new(key, ins, outs, s, h, true, false);
+        memcpy(made[k].name, key, sizeof key);
+        mlx_vector_string_free(ins);
+        mlx_vector_string_free(outs);
+        free(h);
+        free(s);
+        if (err[0] || !made[k].kernel.ctx) BAD("mp_kernel: MLX does not take the function");
+        count++;
+    }
+    mlx_fast_metal_kernel_config config = mlx_fast_metal_kernel_config_new();
+    mlx_vector_array list = mlx_vector_array_new(), out = mlx_vector_array_new();
+    mlx_array r = mlx_array_new();
+    for (size_t i = 0; i < n; i++) mlx_vector_array_append_value(list, at(in[i]));
+    int rc = mlx_fast_metal_kernel_config_add_output_arg(config, shape, dims, MLX_FLOAT32);
+    if (!rc) rc = mlx_fast_metal_kernel_config_set_grid(config, grid[0], grid[1], 1);
+    if (!rc) rc = mlx_fast_metal_kernel_config_set_thread_group(config, grid[0] < 64 ? grid[0] : 64, 1, 1);
+    if (!rc) rc = mlx_fast_metal_kernel_apply(&out, made[k].kernel, list, config, gpu);
+    if (!rc) rc = mlx_vector_array_get(&r, out, 0);
+    mlx_vector_array_free(list);
+    mlx_vector_array_free(out);
+    mlx_fast_metal_kernel_config_free(config);
+    return put(rc, r);
+}
+
 static int32_t eval(const uint64_t *v, size_t n) {
     if (err[0]) return -1;
     mlx_vector_array list = mlx_vector_array_new();

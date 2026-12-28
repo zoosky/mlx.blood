@@ -8,7 +8,6 @@ priv const D: i32 = 2304
 priv const NE: i32 = 1152
 priv const VOCAB: i32 = 200058
 priv const FIFTH: f32 = 0.4472135954999579f32 // 5^-0.5
-priv const HUGE: f32 = 3.4e38f32
 
 /// A message controller: down to rank 64, and up to the gain and the forget values.
 @derive(Copy)
@@ -292,48 +291,11 @@ priv fn attention(l: Layer, xin: [Arr], mut m: Memory, pos: u64, t: i32) -> Arr 
     mean.mul(gates.permute([1, 0, 2]).sigmoid()).mul(open).permute([1, 0, 2]).reshape([t, 3072]).rounded()
 }
 
-/// The inputs of the experts are quantized like their weights. These give the numbers that the codes stand for, without the scale
-/// of the row in the case of NVFP4, which the caller puts back.
-priv fn quant_nvfp4(x: Arr, top: Arr, shape: [i32], blocks: [i32]) -> Arr needs { Mlx } {
-    let b = x.reshape(blocks)
-    // One number per row, in the shape of the blocks.
-    let row: Vec<i32> = [if i + 2 < blocks.len() { blocks[i] } else { 1i32 } for i in 0u64..blocks.len()]
-    let whole = top.reshape(row)
-    let enc = num(1536.0f32).div(whole).min(num(HUGE))
-    let dec = num(1.0f32).div(enc)
-    let outer = whole.scale(1.0f32 / 1536.0f32)
-    let m = b.abs().max_last().mul(enc)
-    let made: Vec<Arr> = []
-    let errs: Vec<Arr> = []
-    for f in [1.0f32 / 6.0f32, 0.25f32] {
-        let s = m.scale(f).min(num(448.0f32)).to_fp8().from_fp8()
-        let y = b.mul(num(1.0f32).div(s.mul(dec)).min(num(HUGE)))
-        let a = y.abs()
-        // 0, 0.5, 1, 1.5, 2, 3, 4, 6, the nearest one, with ties to the even code.
-        let v = num(0.0f32)
-        for c in [(0.25f32, 0.5f32, false), (0.75f32, 0.5f32, true), (1.25f32, 0.5f32, false), (1.75f32, 0.5f32, true), (2.5f32, 1.0f32, false), (3.5f32, 1.0f32, true), (5.0f32, 2.0f32, false)] {
-            let over = if c.2 { num(c.0).le(a) } else { num(c.0).lt(a) }
-            v = v.add(over.to(F32).scale(c.1))
-        }
-        let q = pick(y.lt(num(0.0f32)), v.neg(), v).mul(s)
-        made.push(q)
-        errs.push(q.mul(outer).sub(b).abs().sum_last())
-    }
-    pick(errs[1].lt(errs[0]), made[1], made[0]).reshape(shape)
-}
-priv fn quant_mxfp8(x: Arr, shape: [i32], blocks: [i32]) -> Arr needs { Mlx } {
-    let b = x.reshape(blocks)
-    let raw = b.abs().max_last().scale(1.0f32 / 448.0f32).max(num(1e-30f32))
-    // The next power of two.
-    let p = raw.view(U32).add(whole(8388607.0f32)).bits(whole(2139095040.0f32)).view(F32)
-    b.div(p).max(num(-448.0f32)).min(num(448.0f32)).to_fp8().from_fp8().mul(p).reshape(shape)
-}
-
 /// The numbers that the experts of a visit get for the inputs x, with the scale of the row put back.
 pub fn quantized(v: u64, x: Arr, t: i32) -> Arr needs { Mlx } {
-    if visit_layer(v) >= 20 { return quant_mxfp8(x, [t, D], [t, D / 32, 32]) }
+    if visit_layer(v) >= 20 { return quant_mxfp8(x, t, D, [t, D]) }
     let top = x.abs().max_last()
-    quant_nvfp4(x, top, [t, D], [t, D / 16, 16]).mul(top.scale(1.0f32 / 1536.0f32))
+    quant_nvfp4(x, top, t, D, [t, D]).mul(top.scale(1.0f32 / 1536.0f32))
 }
 
 /// What an NVFP4 product is multiplied with: the scale of the input row and that of the expert.
@@ -348,14 +310,14 @@ priv fn experts(l: Layer, x: Arr, t: i32, plain: bool) -> Arr needs { Mlx } {
     let gamma = ls.sub(ls.lse_last()).exp().scale(8.0f32).reshape([t, 8, 1])
     // The scale of a row, which its codes leave out. 1536 undoes the division in `size`.
     let top = if plain { num(1536.0f32).broadcast([t, 1]) } else { x.abs().max_last() }
-    let qx = if plain { x.reshape([t, 1, 1, D]) } else if l.fp8 { quant_mxfp8(x, [t, 1, 1, D], [t, D / 32, 32]) } else { quant_nvfp4(x, top, [t, 1, 1, D], [t, D / 16, 16]) }
+    let qx = if plain { x.reshape([t, 1, 1, D]) } else if l.fp8 { quant_mxfp8(x, t, D, [t, 1, 1, D]) } else { quant_nvfp4(x, top, t, D, [t, 1, 1, D]) }
     let up = gather_qmm(qx, l.up.code, l.up.scale, id, l.fp8).reshape([t, 8, D])
     let o = (if l.fp8 { up } else { up.mul(l.up.size(id, top.reshape([t, 1, 1]), t)) }).rounded().reshape([t, 8, NE, 2])
     let gate = o.slice([0, 0, 0, 0, t, 8, NE, 1]).reshape([t, 8, NE])
     let wide = o.slice([0, 0, 0, 1, t, 8, NE, 2]).reshape([t, 8, NE])
     let y = gate.scale(0.25f32).tanh().scale(4.0f32).mul(gate.sigmoid()).mul(wide.scale(0.04f32).tanh().scale(25.0f32)).mul(gamma).rounded()
     let most = if plain { num(1536.0f32).broadcast([t, 8, 1]) } else { y.abs().max_last() }
-    let qy = if plain { y.reshape([t, 8, 1, NE]) } else if l.fp8 { quant_mxfp8(y, [t, 8, 1, NE], [t, 8, NE / 32, 32]) } else { quant_nvfp4(y, most, [t, 8, 1, NE], [t, 8, NE / 16, 16]) }
+    let qy = if plain { y.reshape([t, 8, 1, NE]) } else if l.fp8 { quant_mxfp8(y, 8 * t, NE, [t, 8, 1, NE]) } else { quant_nvfp4(y, most, 8 * t, NE, [t, 8, 1, NE]) }
     let down = gather_qmm(qy, l.down.code, l.down.scale, id, l.fp8).reshape([t, 8, D])
     (if l.fp8 { down } else { down.mul(l.down.size(id, most, t)) }).rounded().sum(1).rounded()
 }
