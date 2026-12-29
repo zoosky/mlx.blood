@@ -79,8 +79,8 @@ priv fn advance(m: Model, mut s: Stream, ids: [u32], all: bool, out: str) -> Arr
     let mark = mlx_mark()
     let old = s.held()
     let logits = m.step(mut s, ids, all)?
-    s.settle([logits])?
     for a in old { a.free() }
+    s.settle([logits])?
     for x in s.trace {
         let width: u64 = 2304
         save("$out/${x.0}.f32", x.1.to(F32).bytes(ids.len() * width, 4)?)?

@@ -34,6 +34,7 @@ The first version made 9 to 11 tokens per second, against 42 to 69 in Ollama on 
 | 5. Large matrices by rows and in bfloat16 | 42.0 to 44.0 | 2026-12-29 |
 | 6. Controllers in one batch | 43.7 to 45.5 | 2026-12-29 |
 | 7. Prompts: tokens with the same expert share its matrix | Unchanged, but a prompt is read 3 times as fast | 2026-12-29 |
+| 8. Attention over long texts | 45.3 to 45.4, and 41 instead of 32 after 5,000 tokens | 2026-12-29 |
 
 Every row is 3 runs, each in turn with the build before, with 59 tokens after a prompt of 19 (`./mlx-blood generate M check/ids/p0.json 60`).
 
@@ -216,15 +217,44 @@ On the long text the reference with a slightly disturbed embedding is at 0.45 an
 
 `visits` without `precise` had failed since step 5, because it read the bfloat16 output of attention as f32. It works again.
 
-## Longer texts
+## Step 8: attention over long texts
 
-One run each with step 7, and 39 tokens after the prompt: 41.2 tokens per second after 300 tokens, 35.1 after 1,294, and 32.0 after 5,000.
+After a prompt of 5,000 tokens a token took the GPU 28.4 ms, against 19.0 ms after a short one. All of the difference was attention: 5.0 ms for the products of queries and keys, 2.2 ms for the softmax, 1.0 ms for the sums of the values, and the copies of all keys and values, which every token made.
+
+- A step of at most 8 tokens now does scores, softmax, and sums in one Metal function, in blocks of 32 keys. A second function puts the blocks together and applies the sink and the gate. Longer steps, which read a prompt, run as before. The limit of 8 was not tuned.
+- Keys and values are stored in bfloat16 instead of f32. They were rounded to it before, so nothing is lost.
+- They are in buffers with room for 1,024 more tokens, and MLX writes the new rows into them. That works only if nobody else holds the old array, so a step frees its old caches before the evaluation. A sliding window moves its last 1,023 rows to a new buffer when the room is used up.
+
+Blocks of 64 keys were slower after a short prompt, by about 0.4 ms of GPU time per token.
+
+| Prompt | Step 8, tokens per second after it | Step 7 | Peak memory, step 8 | Step 7 |
+| --- | --- | --- | --- | --- |
+| 19 tokens | 45.3 to 45.4 | 45.1 to 45.4 | 19.2 GB | 19.0 GB |
+| 300 tokens | 44.8 to 44.9 | 42.1 to 42.3 | 20.7 GB | 20.5 GB |
+| 1,294 tokens | 42.7 | 35.4 to 35.9 | 21.2 GB | 21.9 GB |
+| 5,000 tokens, a repeated text | 41.3 to 41.5 | 31.6 to 31.7 | 21.7 GB | 22.9 GB |
+
+These are 59 tokens, in turns, 3 runs for the first row and 2 for the others. One run of step 7 with 40.0 in the first row is left out, because other programs used the machine.
+
+| Check | Step 8 | Step 7 |
+| --- | --- | --- |
+| `blood test`, without rounding, 8 seeds, also past the end of the window and of the first buffers | Off by less than 1e-5 of the largest value | |
+| Attention of every visit alone, 300 tokens in one step, without rounding, against the reference | Equal to 5 decimals in all 48 | The same |
+| `plain` on the 5 sequences: mean KL to the reference, same first choice | 0.0012, 160 of 160 | 0.0012, 160 of 160 |
+| Quantized: mean KL to the reference, same first choice | 0.0075, 156 of 160 | 0.0075, 156 of 160 |
+| Quantized, token by token against one step: mean KL, same first choice | 0.0133, 152 of 160 | 0.0118, 152 of 160 |
+| 1,294 tokens in `plain`: mean KL to the reference, same first choice | 0.41, 1,116 | 0.41, 1,116 |
+| The last 244 of them token by token: mean KL to the reference, same first choice | 0.091, 228 | 0.090, 230 |
+| The same, against larger steps | 0.031, 240 | 0.045, 241 |
+| The 5 prompts against Ollama, 32 tokens | 2 are the same | 2 are the same |
+
+The rows that go token by token are those that test the new functions with the real weights. The others show that longer steps did not change.
 
 ## Next
 
-1. Attention over long texts. After 5,000 tokens the products of queries and keys take about 5 ms per token, and the keys and values are copied for every token.
-2. The rest of a prompt. The last step can have fewer than 64 tokens, and then each of them takes about 3.3 ms as before.
-3. Conversions between f32 and bfloat16, below 1 ms.
+1. The rest of a prompt. The last step can have fewer than 64 tokens, and then each of them takes about 3.3 ms, as before step 7.
+2. Conversions between f32 and bfloat16, below 1 ms.
+3. The large products are now most of a token: about 4 ms for the experts, 5 ms for the matrices of attention, and 1.3 ms for the output head.
 
 ## Also open
 

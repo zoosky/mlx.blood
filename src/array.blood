@@ -34,7 +34,8 @@ pub extern service Mlx {
     priv fn mp_concat(v: [u64], axis: i32) -> u64 = "mp_concat";
     priv fn mp_dequantize(w: u64, scales: u64, fp8: bool, dtype: u32) -> u64 = "mp_dequantize";
     priv fn mp_gather_qmm(x: u64, w: u64, scales: u64, index: u64, fp8: bool, sorted: bool) -> u64 = "mp_gather_qmm";
-    priv fn mp_kernel(name: [u8], header: [u8], source: [u8], inputs: [u64], shape: [i32], grid: [i32]) -> u64 = "mp_kernel";
+    priv fn mp_kernel(name: [u8], header: [u8], source: [u8], inputs: [u64], shape: [i32], grid: [i32], half: bool) -> u64 = "mp_kernel";
+    priv fn mp_put(a: u64, x: u64, start: i32) -> u64 = "mp_put";
     priv fn mp_eval(v: [u64]) -> i32 = "mp_eval";
     priv fn mp_read(a: u64, mut dst: [u8]) -> i32 = "mp_read";
 }
@@ -153,7 +154,9 @@ pub fn Arr.to(a: Arr, dtype: u32) -> Arr needs { Mlx } { Arr { h: Mlx.mp_astype(
 pub fn Arr.rounded(a: Arr) -> Arr needs { Mlx } { Arr { h: Mlx.mp_rounded(a.h) } }
 /// The product of two arrays of bfloat16 numbers, rounded to a bfloat16 and stored as one. MLX adds up in f32.
 pub fn Arr.project(x: Arr, w: Arr) -> Arr needs { Mlx } { Arr { h: Mlx.mp_project(x.h, w.h) } }
-/// Makes `rounded` and the rounding of `project` do nothing, to tell the effect of the rounding from an error.
+/// `a` with the rows of `x` from row `start` on. It costs no copy of `a` when no other handle holds `a` during the evaluation.
+pub fn Arr.put(a: Arr, x: Arr, start: i32) -> Arr needs { Mlx } { Arr { h: Mlx.mp_put(a.h, x.h, start) } }
+/// Makes `rounded`, `kernel_half`, and the rounding of `project` do nothing, to tell the effect of the rounding from an error.
 pub fn mlx_precise(on: bool) needs { Mlx } { Mlx.mp_precise(on) }
 /// The same bits as another type.
 pub fn Arr.view(a: Arr, dtype: u32) -> Arr needs { Mlx } { Arr { h: Mlx.mp_view(a.h, dtype) } }
@@ -173,7 +176,12 @@ pub fn gather_qmm(x: Arr, w: Arr, scales: Arr, index: Arr, fp8: bool, sorted: bo
 /// and can call `rounded(x)`, which does the same as `Arr.rounded`.
 pub fn kernel(name: str, header: str, source: str, inputs: [Arr], shape: [i32], grid: [i32]) -> Arr needs { Mlx } {
     let raw: Vec<u64> = [a.h for a in inputs]
-    Arr { h: Mlx.mp_kernel(std.bytes.of_str(name), std.bytes.of_str(header), std.bytes.of_str(source), raw, shape, grid) }
+    Arr { h: Mlx.mp_kernel(std.bytes.of_str(name), std.bytes.of_str(header), std.bytes.of_str(source), raw, shape, grid, false) }
+}
+/// The same with an output that is stored as bfloat16.
+pub fn kernel_half(name: str, header: str, source: str, inputs: [Arr], shape: [i32], grid: [i32]) -> Arr needs { Mlx } {
+    let raw: Vec<u64> = [a.h for a in inputs]
+    Arr { h: Mlx.mp_kernel(std.bytes.of_str(name), std.bytes.of_str(header), std.bytes.of_str(source), raw, shape, grid, true) }
 }
 
 pub fn eval(v: [Arr]) needs { Mlx } fails { MlxError } {

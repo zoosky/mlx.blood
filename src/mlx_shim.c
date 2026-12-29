@@ -176,11 +176,11 @@ uint64_t mp_gather_qmm(uint64_t x, uint64_t w, uint64_t scales, uint64_t index, 
 }
 
 // A Metal function that the caller brings as text: the body in source, and what stands before it in header. Its inputs are in0, in1,
-// and so on, and its output is out, as f32. The grid has columns, rows, and the most
+// and so on, and its output is out, as f32, or with half as bfloat16 unless mp_precise is on. The grid has columns, rows, and the most
 // columns of a thread group. The name stands for the text, which is read once.
 // The text can call rounded(x), which rounds to a bfloat16 unless mp_precise has turned that off.
 uint64_t mp_kernel(const uint8_t *name, size_t name_len, const uint8_t *header, size_t header_len, const uint8_t *source, size_t source_len,
-                   const uint64_t *in, size_t n, const int32_t *shape, size_t dims, const int32_t *grid, size_t grid_dims) {
+                   const uint64_t *in, size_t n, const int32_t *shape, size_t dims, const int32_t *grid, size_t grid_dims, bool half) {
     static struct { char name[32]; bool precise; mlx_fast_metal_kernel kernel; } made[64];
     static size_t count;
     char key[32];
@@ -209,7 +209,7 @@ uint64_t mp_kernel(const uint8_t *name, size_t name_len, const uint8_t *header, 
     mlx_vector_array list = mlx_vector_array_new(), out = mlx_vector_array_new();
     mlx_array r = mlx_array_new();
     for (size_t i = 0; i < n; i++) mlx_vector_array_append_value(list, at(in[i]));
-    int rc = mlx_fast_metal_kernel_config_add_output_arg(config, shape, dims, MLX_FLOAT32);
+    int rc = mlx_fast_metal_kernel_config_add_output_arg(config, shape, dims, half && !precise ? MLX_BFLOAT16 : MLX_FLOAT32);
     if (!rc) rc = mlx_fast_metal_kernel_config_set_grid(config, grid[0], grid[1], 1);
     if (!rc) rc = mlx_fast_metal_kernel_config_set_thread_group(config, grid[0] < grid[2] ? grid[0] : grid[2], 1, 1);
     if (!rc) rc = mlx_fast_metal_kernel_apply(&out, made[k].kernel, list, config, gpu);
@@ -232,13 +232,24 @@ uint64_t mp_project(uint64_t x, uint64_t w) {
     return put(rc, r);
 }
 
+// a with x in place of its rows from start on, in the type of a. MLX writes into the buffer of a if nobody else holds a.
+uint64_t mp_put(uint64_t a, uint64_t x, int32_t start) {
+    const int *shape = mlx_array_shape(at(a)), *part = mlx_array_shape(at(x));
+    size_t dims = mlx_array_ndim(at(a));
+    int from[8] = {start}, to[8], one[8] = {1, 1, 1, 1, 1, 1, 1, 1};
+    if (!shape || !part || dims == 0 || dims > 8 || dims != mlx_array_ndim(at(x)) || start < 0 || start > shape[0] - part[0]) BAD("mp_put: the rows do not fit");
+    for (size_t i = 0; i < dims; i++) to[i] = shape[i];
+    to[0] = start + part[0];
+    RET(mlx_slice_update(&r, at(a), at(x), from, dims, to, dims, one, dims, gpu));
+}
+
 // To bfloat16 and back in one step, unless mp_precise has turned that off.
 uint64_t mp_rounded(uint64_t a) {
     if (precise) RET(mlx_array_set(&r, at(a)));
     static const char name[] = "rounded", source[] = "uint i = thread_position_in_grid.x; out[i] = rounded(in0[i]);";
     int32_t grid[3] = {(int32_t)mlx_array_size(at(a)), 1, 64};
     return mp_kernel((const uint8_t *)name, sizeof name - 1, NULL, 0, (const uint8_t *)source, sizeof source - 1, &a, 1,
-                     mlx_array_shape(at(a)), mlx_array_ndim(at(a)), grid, 3);
+                     mlx_array_shape(at(a)), mlx_array_ndim(at(a)), grid, 3, false);
 }
 
 static int32_t eval(const uint64_t *v, size_t n) {

@@ -313,7 +313,8 @@ pub fn Model.step(m: Model, mut s: Stream, ids: [u32], all: bool) -> Arr needs {
     logits(from, m.head, if all { t } else { 1 })
 }
 
-/// Computes a step with its caches, and keeps the caches for the next one.
+/// Computes a step with its caches, and keeps the caches for the next one. Free the caches from before the step first, so that MLX can write
+/// the new keys and values into their buffers.
 pub fn Stream.settle(mut s: Stream, with: [Arr]) needs { Mlx } fails { MlxError } {
     let list: Vec<Arr> = [a for a in with]
     for x in s.mem { for a in [x.k, x.v, x.hk, x.hv, x.ha, x.hm] { list.push(a) } }
@@ -321,10 +322,10 @@ pub fn Stream.settle(mut s: Stream, with: [Arr]) needs { Mlx } fails { MlxError 
     eval(list)?
     for v in 0u64..VISITS {
         let x = s.mem[v]
-        s.mem[v] = Memory { k: x.k.keep(), v: x.v.keep(), hk: x.hk.keep(), hv: x.hv.keep(), ha: x.ha.keep(), hm: x.hm.keep() }
+        s.mem[v] = Memory { used: x.used, room: x.room, k: x.k.keep(), v: x.v.keep(), hk: x.hk.keep(), hv: x.hv.keep(), ha: x.ha.keep(), hm: x.hm.keep() }
     }
 }
-/// Frees the caches of a stream, for instance those before a step, after `settle` has made new ones.
+/// The caches of a stream, for the caller to free, for instance those before a step.
 pub fn Stream.held(s: Stream) -> Vec<Arr> {
     let out: Vec<Arr> = []
     for x in s.mem { for a in [x.k, x.v, x.hk, x.hv, x.ha, x.hm] { out.push(a) } }

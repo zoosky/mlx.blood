@@ -25,15 +25,36 @@ pub struct Attn {
     pub taps: Arr
 }
 
-/// What a visit remembers: keys and values [n, 8, 128], and the last 3 inputs of its 4 convolutions.
+/// What a visit remembers: keys and values [room, 8, 128] in bfloat16, of which the first `used` rows count, and the last 3 inputs of its
+/// 4 convolutions.
 @derive(Copy)
-pub struct Memory { pub k: Arr, pub v: Arr, pub hk: Arr, pub hv: Arr, pub ha: Arr, pub hm: Arr }
+pub struct Memory { pub used: i32, pub room: i32, pub k: Arr, pub v: Arr, pub hk: Arr, pub hv: Arr, pub ha: Arr, pub hm: Arr }
 
 pub fn Memory.new() -> Memory needs { Mlx } {
-    let e = zeros([0, 8, 128], F32)
+    let e = zeros([0, 8, 128], BF16)
     let kv = zeros([3, 1024], BF16)
     let x = zeros([3, 2304], F32)
-    Memory { k: e.keep(), v: e.keep(), hk: kv.keep(), hv: kv.keep(), ha: zeros([3, 2304], BF16).keep(), hm: x.keep() }
+    Memory { used: 0, room: 0, k: e.keep(), v: e.keep(), hk: kv.keep(), hv: kv.keep(), ha: zeros([3, 2304], BF16).keep(), hm: x.keep() }
+}
+
+/// Rows of free room in new buffers for keys and values.
+priv const SPARE: i32 = 1024
+
+/// Adds the keys and values of a step. When there is no room, the rows that are still needed go into new buffers.
+priv fn Memory.add(mut m: Memory, k: Arr, v: Arr, full: bool, t: i32) needs { Mlx } {
+    if m.used + t <= m.room {
+        m.k = m.k.put(k, m.used)
+        m.v = m.v.put(v, m.used)
+        m.used += t
+    } else {
+        // A sliding window needs the 1,023 rows before the step at most.
+        let old = if full { m.used } else { std.num.min(m.used, 1023i32) }
+        let free = zeros([SPARE, 8, 128], BF16)
+        m.k = concat([m.k.slice([m.used - old, 0, 0, m.used, 8, 128]), k, free], 0)
+        m.v = concat([m.v.slice([m.used - old, 0, 0, m.used, 8, 128]), v, free], 0)
+        m.used = old + t
+        m.room = m.used + SPARE
+    }
 }
 
 /// in0 has the 3 rows before the step and those of the step, and in1 the taps.
@@ -45,7 +66,8 @@ priv const CONVOLVE: str = r#"
     out[at] = rounded((t + now) * 0.4472135954999579f);
 "#
 
-/// A convolution of keys or values, and then their length. One SIMD group has a head of a token.
+/// A convolution of keys or values, and then their length. One SIMD group has a head of a token. The output is bfloat16, or f32 with
+/// `mlx_precise`, and Metal converts to the former only when told to.
 priv const KEYS: str = r#"
     uint row = thread_position_in_grid.y / 8, head = thread_position_in_grid.y % 8;
     uint col = head * 128 + thread_position_in_grid.x * 4;
@@ -69,7 +91,7 @@ priv const KEYS: str = r#"
 #else
     float size = min(22.627416997969522f / (metal::precise::sqrt(sum) + 1e-6f), 1.0f);
 #endif
-    for (int k = 0; k < 4; k++) out[at + k] = rounded(y[k] * size);
+    for (int k = 0; k < 4; k++) out[at + k] = decltype(out[0] + out[0])(rounded(y[k] * size));
 "#
 
 /// In a FULL layer queries grow with the logarithm of a position past 8,192. in2 has the position of the first token.
@@ -126,6 +148,75 @@ priv const GATE: str = r#"
     out[size_t(row) * 3072 + col] = rounded(x * (1.0f / (1.0f + metal::precise::exp(-gate))));
 "#
 
+/// Attention for a step of few tokens, in blocks of 32 keys. One SIMD group has a block for the 3 queries that share a key head. in0 has the
+/// queries, in1 and in2 the buffers of keys and values, and in3 the biases of the 1,024 distances. in4 has the first row of the buffers
+/// that counts, the number of keys from there to the step, the tokens, and the blocks. A block gives each query the weighted sum of its
+/// values, the largest score, and the sum of the weights, which are relative to that score.
+priv const ATTEND: str = r#"
+    typedef vec<decltype(in1[0] + in1[0]), 4> four;
+    int lane = thread_position_in_grid.x, y = thread_position_in_grid.y, rows = in4[2], blocks = in4[3];
+    int block = y % blocks, h = y / blocks / rows, row = y / blocks % rows, me = int(in4[1]) + row, first = FULL ? 0 : max(me - 1023, 0);
+    size_t base = (size_t(in4[0]) * 8 + h) * 128, ask = size_t(h * 3 * rows + row * 3);
+    int j = block * 32 + lane;
+    threadgroup float3 w[32];
+    float3 s = float3(-INFINITY);
+    if (j >= first && j <= me) {
+        float4 a = 0, b = 0, c = 0;
+        const device four *k = (const device four *)(in1 + base + size_t(j) * 1024);
+        const device float4 *q = (const device float4 *)(in0 + ask * 128);
+        for (int d = 0; d < 32; d++) {
+            float4 x = float4(k[d]);
+            a = fma(x, q[d], a);
+            b = fma(x, q[d + 32], b);
+            c = fma(x, q[d + 64], c);
+        }
+        s = float3(a.x + a.y + a.z + a.w, b.x + b.y + b.z + b.w, c.x + c.y + c.z + c.w) * 0.08838834764831845f;
+        if (me - j < 1024) for (int n = 0; n < 3; n++) s[n] += rounded(in3[(ask + n) * 1024 + me - j]);
+    }
+    // A block without a key that counts has a largest score of -INFINITY, and its weights are 0.
+    float3 top = simd_max(s), sum = j < first || j > me ? float3(0) : metal::precise::exp(s - top);
+    w[lane] = sum;
+    sum = simd_sum(sum);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float4 a = 0, b = 0, c = 0;
+    for (int i = max(first - block * 32, 0); i < min(me + 1 - block * 32, 32); i++) {
+        float4 x = float4(*(const device four *)(in2 + base + size_t(block * 32 + i) * 1024 + lane * 4));
+        a = fma(x, w[i].x, a);
+        b = fma(x, w[i].y, b);
+        c = fma(x, w[i].z, c);
+    }
+    device float *o = out + size_t(y) * 390;
+    for (int d = 0; d < 4; d++) {
+        o[lane * 4 + d] = a[d];
+        o[130 + lane * 4 + d] = b[d];
+        o[260 + lane * 4 + d] = c[d];
+    }
+    if (lane == 0) for (int n = 0; n < 3; n++) {
+        o[n * 130 + 128] = top[n];
+        o[n * 130 + 129] = sum[n];
+    }
+"#
+/// Puts the blocks together, and applies the sink and the gate. in0 has the blocks, in1 the product with `own`, and in2 is in4 of ATTEND.
+priv const MERGE: str = r#"
+    int lane = thread_position_in_grid.x, y = thread_position_in_grid.y, rows = in2[2], blocks = in2[3];
+    int h = y / (3 * rows), row = y / 3 % rows, n = y % 3, head = 3 * h + n, col = head * 128 + lane * 4;
+    const device float *from = in0 + size_t(h * rows + row) * blocks * 390 + n * 130;
+    float top = -INFINITY, sum = 0;
+    for (int b = 0; b < blocks; b++) top = max(top, from[b * 390 + 128]);
+    float4 x = 0;
+    for (int b = 0; b < blocks; b++) {
+        const device float *p = from + b * 390;
+        float e = metal::precise::exp(p[128] - top);
+        sum += e * p[129];
+        x = fma(float4(p[lane * 4], p[lane * 4 + 1], p[lane * 4 + 2], p[lane * 4 + 3]), e, x);
+    }
+    const device auto *own = in1 + size_t(row) * 6552;
+    x *= 1.0f / (1.0f + metal::precise::exp(rounded(own[6528 + head]) - top - metal::precise::log(sum))) / sum;
+    for (int d = 0; d < 4; d++) out[size_t(row) * 3072 + col + d] = rounded(x[d] * (1.0f / (1.0f + metal::precise::exp(-rounded(own[3456 + col + d])))));
+"#
+/// The most tokens of a step for ATTEND. More of them share the reads of the keys better in one large product.
+priv const FEW: i32 = 8
+
 /// The sum over a position and the 3 before it plus the input itself, times 5^-0.5. `old` has the 3 rows before the step, and `taps` is
 /// [2304, 4], the oldest first. Returns the result and the rows for the next step.
 pub fn convolve(x: Arr, old: Arr, taps: Arr, t: i32) -> (Arr, Arr) needs { Mlx } {
@@ -150,7 +241,7 @@ priv fn Attn.keys(a: Attn, value: bool, x: Arr, old: Arr, t: i32) -> (Arr, Arr) 
     let inputs: Vec<Arr> = [all, if value { a.v_taps } else { a.k_taps }]
     if a.full { inputs.push(x.matmul(if value { a.v_dyn } else { a.k_dyn })) }
     let head = "${full_as(a.full)}#define VALUE ${if value { 1u64 } else { 0u64 }}\n"
-    (kernel("keys_${a.full}_$value", head, KEYS, inputs, [t, 8, 128], [32, 8 * t, 32]), all.slice([t, 0, t + 3, 1024]))
+    (kernel_half("keys_${a.full}_$value", head, KEYS, inputs, [t, 8, 128], [32, 8 * t, 32]), all.slice([t, 0, t + 3, 1024]))
 }
 
 /// The output of the heads [T, 3072] for the inputs of q, k, and v.
@@ -163,13 +254,18 @@ pub fn attention(a: Attn, xin: [Arr], mut m: Memory, pos: u64, t: i32) -> Arr ne
     let v = a.keys(true, xin[2], m.hv, t)
     m.hk = k.1
     m.hv = v.1
-    // A sliding window needs the 1,023 rows before the step at most.
+    m.add(k.0, v.0, a.full, t)
     let past = if a.full { pos.to_i32() } else { std.num.min(pos.to_i32(), 1023i32) }
     let n = past + t
-    let keys = concat([m.k, k.0], 0)
-    let values = concat([m.v, v.0], 0)
-    m.k = if !a.full && n > 1023 { keys.slice([n - 1023, 0, 0, n, 8, 128]) } else { keys }
-    m.v = if !a.full && n > 1023 { values.slice([n - 1023, 0, 0, n, 8, 128]) } else { values }
+    let from = m.used - n
+    if t <= FEW {
+        let blocks = (n + 31) / 32
+        let place = Arr.of_u32([from.to_u32(), past.to_u32(), t.to_u32(), blocks.to_u32()], [4])
+        let parts = kernel("attend_${a.full}", full_as(a.full), ATTEND, [q, m.k, m.v, bias, place], [8 * t * blocks, 390], [32, 8 * t * blocks, 32])
+        return kernel("merge", "", MERGE, [parts, all, place], [t, 3072], [32, 24 * t, 32])
+    }
+    let keys = m.k.slice([from, 0, 0, m.used, 8, 128]).to(F32)
+    let values = m.v.slice([from, 0, 0, m.used, 8, 128]).to(F32)
     let s = q.matmul(keys.permute([1, 2, 0]))
     let p = kernel("weigh_${a.full}", full_as(a.full), WEIGH, [s, bias, all, Arr.of_u32([past.to_u32()], [1])], [8, 3 * t, n], [32, 24 * t, 32])
     kernel("gate", "", GATE, [p.matmul(values.permute([1, 0, 2])), all], [t, 3072], [3072, t, 64])
