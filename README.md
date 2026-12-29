@@ -50,8 +50,8 @@ Run `cd specs && accent serve` and open <https://127.0.0.1:4431>. `accent valida
 ## State
 
 - Compared with the `transformers` implementation, the logits differ no more than that implementation differs from itself when its input is disturbed slightly. This was measured without the quantization of the expert inputs, which `transformers` does not have.
-- With that quantization, which is the default here, 1 of 5 prompts gives the same 32 tokens as Ollama. The others part at close choices, where rounding decides.
-- About 43 tokens per second on an M3 Ultra, against 42 to 69 in Ollama.
+- With that quantization, which is the default here, 2 of 5 prompts give the same 32 tokens as Ollama. The others part at close choices, where rounding decides.
+- About 44 tokens per second on an M3 Ultra, against 42 to 69 in Ollama. After a prompt of 5,000 tokens it is 32. A prompt is read at about 300 tokens per second.
 - Positions from 8,192 on are not tested.
 
 ---

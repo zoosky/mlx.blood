@@ -32,6 +32,7 @@ The first version made 9 to 11 tokens per second, against 42 to 69 in Ollama on 
 | 3. Attention and convolutions as Metal functions | 28.0 | 2026-12-29 |
 | 4. The rest of the experts as Metal functions | 30.0 to 30.5 | 2026-12-29 |
 | 5. Large matrices by rows and in bfloat16 | 42.0 to 44.0 | 2026-12-29 |
+| 6. Controllers in one batch | 43.7 to 45.5 | 2026-12-29 |
 
 Every row is 3 runs, each in turn with the build before, with 59 tokens after a prompt of 19 (`./mlx-blood generate M check/ids/p0.json 60`).
 
@@ -160,23 +161,40 @@ So the large matrices of attention and the head are now bfloat16, as in the file
 | 1,294 tokens in `plain`: mean KL to the reference, same first choice | 0.50, 1,126 | 0.50, 1,125 |
 | The 5 prompts against Ollama, 32 tokens | 1 is the same | 1 is the same |
 
+## Step 6: the controllers
+
+The controllers of q, k, and v in a looped visit now run as one batch. A message and the norms that go into its controller are one Metal function, and the forget values and gains are one product.
+
+The gain is small: 43.7 to 45.5 tokens per second against 40.7 to 44.5 for step 5, in 6 runs each in turn, without one run of 36.1 that fell into a load of the CPU by other programs. The GPU is busy for 19.0 ms instead of 19.4 ms. The time of a function on its own had promised more, but these functions already overlapped.
+
+| Check | Step 6 | Step 5 |
+| --- | --- | --- |
+| `blood test`, 8 seeds, without rounding | Off by less than 1e-4 of the largest value | |
+| `plain` on the 5 sequences: mean KL to the reference, same first choice | 0.0012, 160 of 160 | 0.0011, 160 of 160 |
+| Quantized: mean KL to the reference, same first choice | 0.0075, 156 of 160 | 0.0068, 155 of 160 |
+| Quantized, token by token against one step: same first choice | 152 of 160 | 153 of 160 |
+| 1,294 tokens in `plain`: mean KL to the reference, same first choice | 0.50, 1,127 | 0.50, 1,126 |
+| The 5 prompts against Ollama, 32 tokens | 2 are the same | 1 is the same |
+
+## Longer texts
+
+One run each with step 6, and 39 tokens after the prompt. The prompt of 5,000 tokens is a repeated text.
+
+| Prompt | Reading it | Tokens per second after it |
+| --- | --- | --- |
+| 300 tokens | 1.1 s | 42.2 |
+| 1,294 tokens | 4.3 s | 35.9 |
+| 5,000 tokens | 16.4 s | 31.9 |
+
+Reading a prompt takes about 3.3 ms per token at every length, or about 300 tokens per second. For a long prompt that is most of the wait. No step so far has looked at it.
+
 ## Next
 
-GPU time of a token now, with every function in a batch of its own:
-
-| Part | Time |
-| --- | --- |
-| Large products of attention | 5.1 ms |
-| Packed products of the experts | about 4.3 ms |
-| Controllers of the looped visits: 3 small products each, and the blend | about 4 ms |
-| Output head | 1.3 ms |
-| The rest, more than 2,000 short operations | about 8 ms |
-
-1. The controllers. 96 of them run per token, 4 in each looped visit, one by one. The 3 of q, k, and v could run as one.
-2. Conversions between f32 and bfloat16, about 1 ms, which go away when the Metal functions write bfloat16.
-3. Keys and values are copied into a new array for every token and every visit. That grows with the length of the text, and these measurements have less than 80 tokens.
+1. Reading the prompt. Record the GPU time of a step with 256 tokens. The packed products of the experts are the first suspect, because each token picks its own 8 experts. Try larger steps too.
+2. Attention over long texts. After 5,000 tokens the products of queries and keys take about 5 ms per token, and the keys and values are copied for every token.
+3. Conversions between f32 and bfloat16, below 1 ms.
 
 ## Also open
 
-- Some runs are much slower, down to 1.5 tokens per second. It happened while other programs used the CPU, which fits, but was not proven.
+- Some runs are much slower, down to 1.5 tokens per second. It happened while other programs used the CPU, which fits, but was not proven. One run of step 6 made 13 tokens per second while a build and the Spotlight index had the load at 78. A minute later it made 45.
 - Does Ollama use the drafter of the model, and does it quantize the inputs of the experts? Without both answers its number is not a clean comparison.

@@ -59,53 +59,97 @@ priv const NORM: str = r#"
     for (int k = 0; k < 8; k++) out[at + k] = rounded(in0[at + k] * inv * in1[col + k]);
 "#
 
-/// Both rows normalized, one after the other.
-priv const PAIR: str = r#"
-    threadgroup float sh[72][2];
-    uint col = thread_position_in_grid.x * 8;
-    size_t row = thread_position_in_grid.y, at = row * 2304 + col;
-    float v[2] = {0, 0};
+/// The messages for S inputs, which are mixes of the 2 blocks of `bank` with a query each. A row of the output has 3 parts: the input and
+/// the message, both normalized and rounded, which go into the controller, and the message as it is.
+priv const MESSAGE: str = r#"
+    threadgroup float sh[72][4];
+    uint col = thread_position_in_grid.x * 8, rows = threads_per_grid.y / S, s = thread_position_in_grid.y / rows, row = thread_position_in_grid.y % rows;
+    size_t at = size_t(row) * 2304 + col, to = size_t(thread_position_in_grid.y) * 6912 + col;
+    float x[2][8], y[8], v[4] = {0, 0, 0, 0};
     for (int k = 0; k < 8; k++) {
-        v[0] = fma(in0[at + k], in0[at + k], v[0]);
-        v[1] = fma(in1[at + k], in1[at + k], v[1]);
+        float q = query[s * 2304 + col + k] * (1.0f / 48.0f);
+        for (int i = 0; i < 2; i++) {
+            x[i][k] = bank[i][at + k];
+            v[i] = fma(x[i][k], x[i][k], v[i]);
+            v[2 + i] = fma(q, x[i][k], v[2 + i]);
+        }
     }
-    total<2>(v, sh, simdgroup_index_in_threadgroup, simdgroups_per_threadgroup);
+    total<4>(v, sh, simdgroup_index_in_threadgroup, simdgroups_per_threadgroup);
+    float a = metal::precise::rsqrt(fma(v[0], 1.0f / 2304.0f, 1e-6f)), b = metal::precise::rsqrt(fma(v[1], 1.0f / 2304.0f, 1e-6f));
+    float la = v[2] * a, lb = v[3] * b, top = max(la, lb);
+    la = metal::precise::exp(la - top);
+    lb = metal::precise::exp(lb - top);
+    float sum = la + lb;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int i = 0; i < 4; i++) v[i] = 0;
+    for (int k = 0; k < 8; k++) {
+        y[k] = fma(lb * b, x[1][k], la * a * x[0][k]) / sum;
+        x[0][k] = from[s][at + k];
+        v[0] = fma(x[0][k], x[0][k], v[0]);
+        v[1] = fma(y[k], y[k], v[1]);
+    }
+    total<4>(v, sh, simdgroup_index_in_threadgroup, simdgroups_per_threadgroup);
     for (int i = 0; i < 2; i++) v[i] = metal::precise::rsqrt(fma(v[i], 1.0f / 2304.0f, 1e-6f));
     for (int k = 0; k < 8; k++) {
-        out[row * 4608 + col + k] = rounded(in0[at + k] * v[0]);
-        out[row * 4608 + 2304 + col + k] = rounded(in1[at + k] * v[1]);
+        out[to + k] = rounded(x[0][k] * v[0]);
+        out[to + 2304 + k] = rounded(y[k] * v[1]);
+        out[to + 4608 + k] = y[k];
     }
 "#
 
-/// in0 is the input, in1 the message, in2 and in3 are the forget and gain values, and in4 is the norm.
+/// (1 - tanh(forget)) * input + tanh(gain) * message, normalized. `gates` has the forget values of a row and then its gains.
 priv const BLEND: str = r#"
     threadgroup float sh[72][1];
-    uint col = thread_position_in_grid.x * 8;
-    size_t at = size_t(thread_position_in_grid.y) * 2304 + col;
+    uint col = thread_position_in_grid.x * 8, rows = threads_per_grid.y / S, s = thread_position_in_grid.y / rows, row = thread_position_in_grid.y % rows;
+    size_t y = thread_position_in_grid.y, at = y * 2304 + col;
     float x[8], v[1] = {0};
     for (int k = 0; k < 8; k++) {
-        x[k] = (1.0f - metal::precise::tanh(in2[at + k])) * in0[at + k] + metal::precise::tanh(in3[at + k]) * in1[at + k];
+        float forget = gates[y * 4608 + col + k], gain = gates[y * 4608 + 2304 + col + k];
+        x[k] = (1.0f - metal::precise::tanh(forget)) * from[s][size_t(row) * 2304 + col + k] + metal::precise::tanh(gain) * messages[y * 6912 + 4608 + col + k];
         v[0] = fma(x[k], x[k], v[0]);
     }
     total<1>(v, sh, simdgroup_index_in_threadgroup, simdgroups_per_threadgroup);
     float inv = metal::precise::rsqrt(fma(v[0], 1.0f / 2304.0f, 1e-6f));
-    for (int k = 0; k < 8; k++) out[at + k] = rounded(x[k] * inv * in4[col + k]);
+    for (int k = 0; k < 8; k++) out[at + k] = rounded(x[k] * inv * weight[s][col + k]);
 "#
+
+/// The message controllers of S inputs: a query each [S, 2304], the matrices down to rank 64 [S, 4608, 64] in bfloat16, and those up to
+/// the forget values and the gains [S, 64, 4608] in f32.
+@derive(Copy)
+pub struct Control { pub query: Arr, pub down: Arr, pub up: Arr }
+
+priv fn names(from: u64, count: u64) -> str {
+    let list = "in$from"
+    for i in from + 1..from + count { list = "$list, in$i" }
+    list
+}
 
 /// Depth attention over up to 7 blocks [t, 2304]: each divided by its RMS, and weighted by a softmax over their products with the query.
 pub fn mix(blocks: [Arr], query: Arr, t: i32) -> Arr needs { Mlx } {
     let n = blocks.len()
-    let list = "in0"
-    for i in 1u64..n { list = "$list, in$i" }
     let inputs: Vec<Arr> = [b for b in blocks]
     inputs.push(query)
-    kernel("mix$n", "constant constexpr int N = $n;$TOTAL", "const device float *from[N] = {$list}, *query = in$n;$MIX", inputs, [t, 2304], [288, t, 288])
+    kernel("mix$n", "constant constexpr int N = $n;$TOTAL", "const device float *from[N] = {${names(0, n)}}, *query = in$n;$MIX", inputs, [t, 2304], [288, t, 288])
 }
 /// Every row divided by its root mean square, times `weight`, rounded.
 pub fn rms_norm(x: Arr, weight: Arr, t: i32) -> Arr needs { Mlx } { kernel("rms_norm", TOTAL, NORM, [x, weight], [t, 2304], [288, t, 288]) }
-/// The rows of a and b divided by their root mean squares, side by side, rounded.
-pub fn rms_pair(a: Arr, b: Arr, t: i32) -> Arr needs { Mlx } { kernel("rms_pair", TOTAL, PAIR, [a, b], [t, 4608], [288, t, 288]) }
-/// (1 - tanh(forget)) * x + tanh(gain) * message, as `rms_norm` returns it.
-pub fn gated(x: Arr, message: Arr, forget: Arr, gain: Arr, weight: Arr, t: i32) -> Arr needs { Mlx } {
-    kernel("gated", TOTAL, BLEND, [x, message, forget, gain, weight], [t, 2304], [288, t, 288])
+/// The inputs of a looped visit [S, t, 2304]: every one of `dest`, with a message from the 2 blocks of `bank` blended in by its controller,
+/// normalized, and times its row of `weights`.
+pub fn blend(dest: [Arr], bank: [Arr], c: Control, weights: [Arr], t: i32) -> Arr needs { Mlx } {
+    let n = dest.len()
+    let s = n.to_i32()
+    let head = "constant constexpr int S = $n;$TOTAL"
+    let inputs: Vec<Arr> = [d for d in dest]
+    inputs.push(bank[0])
+    inputs.push(bank[1])
+    inputs.push(c.query)
+    let open = "const device float *from[S] = {${names(0, n)}}, *bank[2] = {${names(n, 2)}}, *query = in${n + 2};"
+    let messages = kernel("message$n", head, "$open$MESSAGE", inputs, [s, t, 6912], [288, s * t, 288])
+    let gates = messages.slice([0, 0, 0, s, t, 4608]).project(c.down).to(F32).matmul(c.up)
+    let parts: Vec<Arr> = [d for d in dest]
+    for w in weights { parts.push(w) }
+    parts.push(messages)
+    parts.push(gates)
+    let start = "const device float *from[S] = {${names(0, n)}}, *weight[S] = {${names(n, n)}}, *messages = in${2 * n}, *gates = in${2 * n + 1};"
+    kernel("blend$n", head, "$start$BLEND", parts, [s, t, 2304], [288, s * t, 288])
 }

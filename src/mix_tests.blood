@@ -50,17 +50,41 @@ test "a mix of 1 to 5 blocks equals the array operations" (seed: u64) {
         }
     }
 }
-test "the norms and the blend equal the array operations" (seed: u64) {
+test "the norm equals the array operations" (seed: u64) {
     provide { Mlx } {
         mlx_open()?
         let x = rows(seed, 5, 2304)
-        let y = rows(seed + 1, 5, 2304)
-        let f = rows(seed + 2, 5, 2304).scale(0.2f32)
-        let g = rows(seed + 3, 5, 2304).scale(0.2f32)
         let w = rows(seed + 4, 1, 2304).reshape([2304])
         assert off(rms_norm(x, w, 5), ops_unit(x).mul(w), 11520)? < 0.004f32
-        assert off(rms_pair(x, y, 5), concat([ops_unit(x), ops_unit(y)], -1), 23040)? < 0.004f32
-        let want = ops_unit(num(1.0f32).sub(f.tanh()).mul(x).add(g.tanh().mul(y))).mul(w)
-        assert off(gated(x, y, f, g, w, 5), want, 11520)? < 0.004f32
+    }
+}
+test "the blend of 1 and 3 inputs equals the array operations" (seed: u64) {
+    provide { Mlx } {
+        mlx_open()?
+        let t: i32 = 5
+        for precise in [true, false] {
+            mlx_precise(precise)
+            for s in [1i32, 3] {
+                let n = s.to_u64()
+                let bank = [rows(seed, t, 2304), rows(seed + 1, t, 2304)]
+                let dest: Vec<Arr> = [rows(seed + 2 + i, t, 2304) for i in 0u64..n]
+                let weights: Vec<Arr> = [rows(seed + 5 + i, 1, 2304).reshape([2304]) for i in 0u64..n]
+                let query = rows(seed + 8, s, 2304)
+                let down = rows(seed + 11, s * 64, 4608).scale(0.01f32).to(BF16).reshape([s, 64, 4608]).permute([0, 2, 1])
+                let up = rows(seed + 12, s * 64, 4608).scale(0.1f32).reshape([s, 64, 4608])
+                let got = blend(dest, bank, Control { query, down, up }, weights, t)
+                for i in 0i32..s {
+                    let own = i.to_u64()
+                    let msg = ops_mix(bank, query.slice([i, 0, i + 1, 2304]).reshape([2304]))
+                    let pair = concat([ops_unit(dest[own]).rounded(), ops_unit(msg).rounded()], -1)
+                    let gates = pair.matmul(down.slice([i, 0, 0, i + 1, 4608, 64]).reshape([4608, 64]).to(F32)).rounded().matmul(up.slice([i, 0, 0, i + 1, 64, 4608]).reshape([64, 4608]))
+                    let kept = num(1.0f32).sub(gates.slice([0, 0, t, 2304]).tanh()).mul(dest[own])
+                    let want = ops_unit(kept.add(gates.slice([0, 2304, t, 4608]).tanh().mul(msg))).mul(weights[own]).rounded()
+                    let d = off(got.slice([i, 0, 0, i + 1, t, 2304]), want, 11520)?
+                    if !(d < if precise { 1e-4f32 } else { 0.02f32 }) { fail MlxError { message: "off by $d, precise $precise, input $i of $s" } }
+                }
+            }
+        }
+        mlx_precise(false)
     }
 }

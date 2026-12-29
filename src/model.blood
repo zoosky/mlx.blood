@@ -7,10 +7,6 @@ priv const LAYERS: u64 = 24
 priv const D: i32 = 2304
 priv const VOCAB: i32 = 200058
 
-/// A message controller: down to rank 64, and up to the gain and the forget values.
-@derive(Copy)
-priv struct Control { down: Arr, gain: Arr, forget: Arr, query: Arr }
-
 /// Weights are transposed, so that a product is x * W.
 priv struct Layer {
     full: bool
@@ -78,6 +74,28 @@ priv fn Weights.half(w: Weights, names: [str]) -> Arr needs { Mlx, std.sys.Fs } 
     mlx_release(mark)
     a
 }
+priv fn Weights.control(w: Weights, names: [str], from: [Arr]) -> Control needs { Mlx, std.sys.Fs } fails { MlxError } {
+    let mark = mlx_mark()
+    let s = names.len().to_i32()
+    let downs: Vec<Arr> = []
+    let ups: Vec<Arr> = []
+    for n in names {
+        downs.push(w.load("$n.down_weight")?)
+        ups.push(w.load("$n.forget_weight")?)
+        ups.push(w.load("$n.gain_weight")?)
+    }
+    let query = concat(from, 0).reshape([s, D]).keep()
+    let a = concat(downs, 0).to(BF16).reshape([s, 64, 2 * D])
+    let b = concat(ups, 0).to(F32).reshape([s, 2 * D, 64])
+    eval([query, a, b])?
+    let down = a.permute([0, 2, 1]).keep()
+    let up = b.permute([0, 2, 1]).keep()
+    eval([down, up])?
+    for r in downs { r.free() }
+    for r in ups { r.free() }
+    mlx_release(mark)
+    Control { query, down, up }
+}
 priv fn part(a: Arr, i: i32) -> Arr needs { Mlx } fails { MlxError } {
     let mark = mlx_mark()
     let x = a.slice([i, 0, i + 1, D]).reshape([D]).keep()
@@ -114,13 +132,8 @@ priv fn Model.layer(w: Weights, l: u64, cross: Arr, cross_kv: Arr) -> Layer need
     let ctrl: Vec<Control> = []
     if l >= 6 && l < 18 {
         let i = 2 * (l - 6).to_i32()
-        let from = [part(cross, i)?, part(cross_kv, i)?, part(cross_kv, i + 1)?, part(cross, i + 1)?]
-        let s: u64 = 0
-        for name in ["attn", "k", "v", "mlp"] {
-            let c = "$n.controllers.$name"
-            ctrl.push(Control { down: w.dense("$c.down_weight")?, gain: w.dense("$c.gain_weight")?, forget: w.dense("$c.forget_weight")?, query: from[s] })
-            s += 1
-        }
+        ctrl.push(w.control(["$n.controllers.attn", "$n.controllers.k", "$n.controllers.v"], [part(cross, i)?, part(cross_kv, i)?, part(cross_kv, i + 1)?])?)
+        ctrl.push(w.control(["$n.controllers.mlp"], [part(cross, i + 1)?])?)
     }
     // The static taps of a FULL layer are [4, 1024], the newest one first. Here all are [1024, 4], the oldest first.
     let taps: Vec<Arr> = []
@@ -186,13 +199,6 @@ pub fn Stream.new() -> Stream needs { Mlx } {
     Stream { pos: 0, plain: false, mem, tracing: false, trace: [] }
 }
 
-/// The input of a looped visit: `dest`, with a message from the pass before blended in by a controller, normalized.
-priv fn blend(dest: Arr, bank: [Arr], c: Control, norm: Arr, t: i32) -> Arr needs { Mlx } {
-    let msg = mix(bank, c.query, t)
-    let hid = rms_pair(dest, msg, t).matmul(c.down).rounded()
-    gated(dest, msg, hid.matmul(c.forget), hid.matmul(c.gain), norm, t)
-}
-
 /// The numbers that the experts of a visit get for the inputs x, with the scale of the row put back.
 pub fn quantized(v: u64, x: Arr, t: i32) -> Arr needs { Mlx } {
     if visit_layer(v) >= 20 { return quant_mxfp8(x, t, D, [t, D]) }
@@ -256,7 +262,7 @@ pub fn Model.step(m: Model, mut s: Stream, ids: [u32], all: bool) -> Arr needs {
         let run = if first { aout } else { (stack.pop() ?? base).add(aout) }
         stack.push(run)
         let y = mix(stack, l.mlp_query, t)
-        let min = if looped { blend(y, bank, l.ctrl[3], l.mlp_norm, t) } else { rms_norm(y, l.mlp_norm, t) }
+        let min = if looped { blend([y], bank, l.ctrl[1], [l.mlp_norm], t).reshape([t, D]) } else { rms_norm(y, l.mlp_norm, t) }
         let sums = experts(l.moe, min, t, s.plain)
         let cm = convolve(sums, mem.hm, l.mlp_taps, t)
         mem.hm = cm.1
@@ -285,10 +291,12 @@ pub fn Model.step(m: Model, mut s: Stream, ids: [u32], all: bool) -> Arr needs {
             if next == 6 { start = dest[0] }
         }
         xin.clear()
-        for i in 0u64..3 {
-            let own = if nl.full { i } else { 0u64 }
-            let x = if v + 1 >= 18 && v + 1 < 42 { blend(dest[own], bank, nl.ctrl[i], nl.norms[own], t) } else if i > own { xin[0] } else { rms_norm(dest[own], nl.norms[own], t) }
-            xin.push(x)
+        let own = [if nl.full { i } else { 0u64 } for i in 0u64..3]
+        if v + 1 >= 18 && v + 1 < 42 {
+            let x = blend([dest[i] for i in own], bank, nl.ctrl[0], [nl.norms[i] for i in own], t)
+            for i in 0i32..3 { xin.push(x.slice([i, 0, 0, i + 1, t, D]).reshape([t, D])) }
+        } else {
+            for i in 0u64..3 { xin.push(if i > own[i] { xin[0] } else { rms_norm(dest[i], nl.norms[i], t) }) }
         }
         let live = s.held()
         for a in stack { live.push(a) }
