@@ -5,7 +5,7 @@ alias: "e001"
 state: "in_progress"
 date: 2026-12-28
 lead: "From a verified forward pass that takes token IDs to a program you can talk to."
-related: ["f001", "f002", "f003", "f004", "f005"]
+related: ["f001", "f002", "f003", "f004", "f005", "f006", "f007"]
 ---
 
 ## Problem
@@ -24,13 +24,15 @@ Inkling 2 Mini runs in llama.blood only on NVIDIA GPUs. mlx.blood runs it on a M
 | F002 | Text in and out, so that the program can be used at all. Done |
 | F003 | Checks that run without the 50 GB reference, so that later changes are safe. Done |
 | F004 | Speed. Done |
-| F005 | Contexts beyond 8,192 tokens |
+| F005 | Contexts beyond 8,192 tokens. Done |
+| F006 | Conversations, with the model loaded once |
+| F007 | Sampling |
 
 F003 comes before F004, because work on speed changes the code that the checks protect.
 
 ## Not planned yet
 
-Sampling, a server, several agents on one prompt, the drafter, tools, and vision.
+A server, several agents on one prompt, the drafter, tools, and vision.
 
 ## Risks
 

@@ -2,10 +2,10 @@
 /// Adapted from ink_chat.blood of llama.blood.
 namespace mlx
 
-/// Positions from here on are not tested, see f005.
-priv const ROOM: u64 = 8192
+/// The most tokens of a question and its answer. The model allows 1,048,576, but no more than this was tried, see f005.
+priv const ROOM: u64 = 128_000
 /// The most tokens of an answer unless -n is given. The thinking counts too.
-priv const ANSWER: u64 = 2048
+priv const ANSWER: u64 = 8192
 
 /// The numbers that the template has for the names.
 priv fn effort_number(name: str) -> str fails { MlxError } {

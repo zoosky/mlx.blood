@@ -148,3 +148,28 @@ pub fn check_model(dir: str, from: str) needs { Mlx, std.sys.Fs, std.sys.Stdio }
     if bad > 0 { fail MlxError { message: "$bad of 6 comparisons are above their limit" } }
     say("all checks pass")?
 }
+
+/// Compares the program with the texts of a file in the format of reference.bin, and prints a line for every 1,024 positions. There are no
+/// limits, because this is for texts that have no measured ones, such as long ones.
+pub fn compare_file(dir: str, path: str, plain: bool) needs { Mlx, std.sys.Fs, std.sys.Stdio } fails { MlxError } {
+    let texts = read_texts(path)?
+    let m = Model.open(Weights.open(dir)?)?
+    for x in texts {
+        let found = Found { off: [], same: [] }
+        let t0 = std.perf.now_ns()
+        compare(m, x, plain, x.split, mut found)?
+        let at: u64 = 0
+        while at < found.off.len() {
+            let end = std.num.min(at + 1024, found.off.len())
+            let sum = 0.0f64
+            let same: u64 = 0
+            for i in at..end {
+                sum += found.off[i]
+                if found.same[i] { same += 1 }
+            }
+            say("from ${x.first + at}: difference ${short_number(sum / (end - at).to_f64())}, same first choice $same of ${end - at}")?
+            at = end
+        }
+        say("${x.ids.len()} tokens in ${ms(t0, std.perf.now_ns())} ms, peak ${mlx_peak() / 1_000_000} MB")?
+    }
+}

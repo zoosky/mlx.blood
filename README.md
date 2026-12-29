@@ -6,7 +6,7 @@ It is an early version: it answers one question per call, always with the most l
 
 ## Build
 
-Needs a Mac with Apple Silicon, Blood 0.0.26, and Homebrew. The model takes about 19 GB of memory.
+Needs a Mac with Apple Silicon, Blood 0.0.26, and Homebrew. The program takes about 25 GB of memory, and 41 GB with a text of 128,000 tokens.
 
 ```sh
 brew install mlx-c
@@ -31,11 +31,11 @@ The answer goes to stdout as it is made. The model thinks first, and that goes t
 
 | Option | Meaning |
 | --- | --- |
-| `-n N` | The most tokens, thinking included. 2,048 if not given |
+| `-n N` | The most tokens, thinking included. 8,192 if not given |
 | `--system TEXT` | Instructions that come before the question |
 | `--effort NAME` | How much the model thinks: `none` (the default), `minimal`, `low`, `medium`, `high`, `xhigh`, or `max` |
 
-Question and answer have at most 8,192 tokens together. All commands are listed at the top of `src/main.blood`.
+Question and answer have at most 128,000 tokens together. Reading that many takes over 9 minutes, and 32,000 take 47 seconds. All commands are listed at the top of `src/main.blood`.
 
 ## Source
 
@@ -65,8 +65,8 @@ Run `cd specs && accent serve` and open <https://127.0.0.1:4431>. `accent valida
 
 - Compared with the `transformers` implementation, the logits differ no more than that implementation differs from itself when its input is disturbed slightly. This was measured without the quantization of the expert inputs, which `transformers` does not have.
 - With that quantization, which is the default here, 2 of 5 prompts give the same 32 tokens as Ollama. The others part at close choices, where rounding decides.
-- About 45 tokens per second on an M3 Ultra, against 42 to 69 in Ollama. After a prompt of 5,000 tokens it is 41. A prompt is read at about 1,000 tokens per second.
-- Positions from 8,192 on are not tested.
+- About 45 tokens per second on an M3 Ultra, against 42 to 69 in Ollama. After a prompt of 5,000 tokens it is 41, after 32,000 it is 33, and after 128,000 it is 18. A short prompt is read at about 1,000 tokens per second.
+- Compared with the reference up to 20,480 tokens. Beyond that, one question about a text of 128,000 tokens was answered correctly.
 
 ---
 

@@ -61,7 +61,14 @@ priv fn check(rc: i32) needs { Mlx } fails { MlxError } {
     }
 }
 
-pub fn mlx_open() needs { Mlx } fails { MlxError } { check(Mlx.mp_open())? }
+/// MLX keeps freed buffers to use them again. The steps of a long prompt need larger ones each time, so without a limit the old ones pile
+/// up: 10 GB after 8,000 tokens, and more than this program may take after 100,000. This much is enough for the full speed.
+priv const KEPT: u64 = 1_000_000_000
+
+pub fn mlx_open() needs { Mlx } fails { MlxError } {
+    check(Mlx.mp_open())?
+    Mlx.mp_cache_limit(KEPT)
+}
 
 pub fn mlx_device() -> str needs { Mlx } {
     let raw: [u8; 256] = [0; 256]
@@ -70,8 +77,6 @@ pub fn mlx_device() -> str needs { Mlx } {
 }
 pub fn mlx_active() -> u64 needs { Mlx } { Mlx.mp_memory(0) }
 pub fn mlx_peak() -> u64 needs { Mlx } { Mlx.mp_memory(1) }
-/// How many bytes of freed buffers MLX may hold on to.
-pub fn mlx_cache_limit(bytes: u64) needs { Mlx } { Mlx.mp_cache_limit(bytes) }
 
 /// Arrays made after a mark are freed by `mlx_release`, except those that `keep` returned.
 pub fn mlx_mark() -> u64 needs { Mlx } { Mlx.mp_mark() }

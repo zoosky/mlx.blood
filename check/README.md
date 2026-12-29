@@ -55,6 +55,24 @@ $PY w/ref_noise.py $M w/ids1294.json n1294 notrace
 $PY ../check/pack.py . ../check/reference.bin
 ```
 
+## Long texts
+
+`ref_long.py` runs the reference on the GPU, in steps of 512 tokens, which takes minutes instead of hours. It needs 57 GB for 20,480 tokens and stops by itself above 62 GB. On `ids1294` it differs from the reference on the CPU by 0.0269, as much as the noise floor there.
+
+`long.bin` has its results for the positions 16,384 to 20,479 of the documents of llama.blood. After changes to attention, compare with it, which takes 45 seconds:
+
+```sh
+./mlx-blood compare $M check/long.bin plain
+```
+
+The mean of its 4 lines was 0.0167. The noise floor is 0.0170. Without the growth of the queries past position 8,192 it was 0.0222.
+
+To make it again, with IDS a JSON list of tokens:
+
+```sh
+$PY ../check/ref_long.py $M IDS long.bin noisy.bin 16384; $PY ../check/floor.py long.bin noisy.bin
+```
+
 ## The stored tokens
 
 `texts.py` makes `texts.json` with the tokenizer and the chat template of the model in `transformers`. `unicode.py` makes the table of characters for the tokenizer. Both run in the directory of the repository and need little memory:

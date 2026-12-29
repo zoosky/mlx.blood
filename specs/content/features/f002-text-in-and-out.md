@@ -36,8 +36,8 @@ Options: `-n N` for the most tokens of the answer, `--system TEXT`, and `--effor
 - **Copied, not a dependency.** `tokenizer.blood` and the chat format are adapted from llama.blood (MIT, see `THIRD_PARTY.md`), without its GGUF part. As a package it would bring its Metal bridge along.
 - **The answer goes to stdout, everything else to stderr.** The thinking is marked and dim there, followed by the times. So `2>/dev/null` or a pipe gives only the answer.
 - **Effort `none` is the default.** The template of the model has 0.9. Even with `none` the model thought first in every test so far.
-- **The limit counts the thinking**, and is 2,048 tokens unless `-n` is given. If it comes before the answer, the program ends with exit code 1. If it cuts the answer off, a note says so.
-- **Question and answer have at most 8,192 tokens together**, because nothing beyond is tested, see F005. A longer question is an error.
+- **The limit counts the thinking**, and is 8,192 tokens unless `-n` is given. If it comes before the answer, the program ends with exit code 1. If it cuts the answer off, a note says so.
+- **Question and answer have at most 128,000 tokens together**, the most that was tried, see [F005](/features/f005-long-contexts). A longer question is an error.
 - **Marks in a question stay text.** `<|end_message|>` in a question does not end it.
 
 ## The classes of characters
@@ -50,9 +50,9 @@ The split into words needs to know what a letter is. llama.blood has tables of U
 - The tokens of 263,712 random texts (`check/fuzz_tokens.py` with the seeds 0, 1, and 2), with every assigned character outside the large blocks among them, and of 894 source files and documents (11.5 million tokens, compared once with a script that is not kept) equal those of `tokenizers` 0.23.3. No difference was found.
 - `./mlx-blood check` compares 46 texts and 14 chats of `check/texts.json` with the reference each time. `blood test` covers the split, the merges, characters that span tokens, and the parts of an answer.
 - An answer with Japanese, Hindi, Arabic, a family emoji of 7 code points, and 𓀀 printed correctly. It reached a pipe in 52 pieces over 1.3 seconds.
-- A question of 7,702 tokens was answered sensibly, with the first token after 8.1 seconds. This long, the logits are not compared with a reference.
+- A question of 7,702 tokens was answered sensibly, with the first token after 8.1 seconds. F005 has the comparison with the reference at this length.
 
 ## Left for later
 
-- Sampling. The model's own settings are temperature 1, here it is greedy.
-- A conversation with more than one question, tools, and images.
+- Sampling, see [F007](/features/f007-sampling), and conversations, see [F006](/features/f006-conversations).
+- Tools and images.
