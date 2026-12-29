@@ -1,0 +1,154 @@
+/// The functions of attn.blood against the same formulas written as array operations. Needs a GPU, and no model.
+namespace mlx
+
+/// The sum over this position and the 3 before it. `x` is [T, W], `old` has the 3 rows before it, and `taps` is [W, 4], or
+/// [T, W, 4] when they depend on the token, the oldest first. Returns the sum and the rows for the next step.
+priv fn ops_convolve(x: Arr, old: Arr, taps: Arr, per_token: bool, t: i32, width: i32) -> (Arr, Arr) needs { Mlx } {
+    let all = concat([old, x], 0)
+    let sum = zeros([1], F32)
+    for i in 0i32..4 {
+        let tap = if per_token { taps.slice([0, 0, i, t, width, i + 1]).reshape([t, width]) } else { taps.slice([0, i, width, i + 1]).reshape([width]) }
+        sum = sum.add(all.slice([i, 0, i + t, width]).mul(tap))
+    }
+    (sum, all.slice([t, 0, t + 3, width]))
+}
+
+/// Scales vectors along the last axis down to the length `limit`.
+priv fn ops_clip(x: Arr, limit: f32) -> Arr needs { Mlx } { x.mul(num(limit).div(x.square().sum_last().sqrt().add(num(1e-6f32))).min(num(1.0f32))) }
+
+/// The taps of a key or value convolution. A FULL layer adds 4 taps per token and head, which come the newest one first.
+priv fn ops_taps(l: Attn, fixed: Arr, dyn: Arr, x: Arr, t: i32) -> Arr needs { Mlx } {
+    if !l.full { return fixed }
+    let own = x.matmul(dyn).rounded().reshape([t, 8, 1, 4]).take(Arr.of_u32([3, 2, 1, 0], [4]), 3)
+    own.broadcast([t, 8, 128, 4]).reshape([t, 1024, 4]).add(fixed)
+}
+
+priv fn ops_attention(l: Attn, xin: [Arr], mut m: Memory, pos: u64, t: i32) -> Arr needs { Mlx } {
+    let end = pos.to_i32() + t
+    let all = xin[0].matmul(l.own).rounded()
+    let gates = all.slice([0, 3456, t, 6528]).reshape([t, 24, 128])
+    let sink = all.slice([0, 6528, t, 6552]).permute([1, 0]).reshape([24, t, 1])
+    let place = arange(pos.to_i32(), end, F32)
+    let tau = if l.full { num(1.0f32).add(place.add(num(1.0f32)).scale(1.0f32 / 8192.0f32).max(num(1.0f32)).ln().scale(0.1f32)).reshape([t, 1, 1]) } else { num(1.0f32) }
+    // Queries, and the bias of the 1,024 distances.
+    let q = ops_clip(all.slice([0, 0, t, 3072]).reshape([t, 24, 128]).mul(l.q_scale), 22.627416997969522f32).rounded().mul(tau).rounded()
+    let r = ops_clip(all.slice([0, 3072, t, 3456]).reshape([t, 24, 16]).mul(l.r_scale), 8.0f32).rounded().mul(tau).rounded()
+    let rel = r.matmul(l.rel).rounded()
+    // Keys and values: a convolution each, then a length.
+    let share = if l.full { 1.0f32 / 3.0f32 } else { 0.4472135954999579f32 }
+    let k_in = xin[1].matmul(l.k).rounded()
+    let v_in = xin[2].matmul(l.v).rounded()
+    let ck = ops_convolve(k_in, m.hk, ops_taps(l, l.k_taps, l.k_dyn, xin[1], t), l.full, t, 1024)
+    let cv = ops_convolve(v_in, m.hv, ops_taps(l, l.v_taps, l.v_dyn, xin[2], t), l.full, t, 1024)
+    let k = ops_clip(ck.0.add(k_in).scale(share).rounded().reshape([t, 8, 128]), 22.627416997969522f32).rounded()
+    let v0 = cv.0.add(v_in).scale(share).rounded().reshape([t, 8, 128])
+    let v = v0.mul(v0.square().sum_last().scale(1.0f32 / 128.0f32).add(num(1e-6f32)).rsqrt()).rounded()
+    // A sliding window needs the 1,023 rows before the step at most.
+    let past = if l.full { pos.to_i32() } else { std.num.min(pos.to_i32(), 1023i32) }
+    let n = past + t
+    m.k = concat([m.k, k], 0)
+    m.v = concat([m.v, v], 0)
+    m.hk = ck.1
+    m.hv = cv.1
+    // Scores [24, T, n]. 3 query heads share a key head.
+    let head = Arr.of_u32([(i / 3).to_u32() for i in 0u64..24], [24])
+    let keys = m.k.permute([1, 0, 2]).take(head, 0)
+    let values = m.v.permute([1, 0, 2]).take(head, 0)
+    if !l.full && n > 1023 {
+        m.k = m.k.slice([n - 1023, 0, 0, n, 8, 128])
+        m.v = m.v.slice([n - 1023, 0, 0, n, 8, 128])
+    }
+    let s = q.permute([1, 0, 2]).matmul(keys.permute([0, 2, 1])).scale(0.08838834764831845f32)
+    let far = arange(past, n, I32).reshape([t, 1]).sub(arange(0, n, I32).reshape([1, n]))
+    let zero = num_as(0.0f32, I32)
+    let last = num_as(1023.0f32, I32)
+    let close = zero.le(far).both(far.le(last))
+    let at = far.max(zero).min(last).reshape([t, 1, n]).broadcast([t, 24, n])
+    let bias = rel.take_along(at, 2).permute([1, 0, 2])
+    let seen = if l.full { zero.le(far) } else { close }
+    let score = pick(seen, s.add(pick(close, bias, num(0.0f32))), num(-1e30f32))
+    let mean = score.softmax_last().matmul(values)
+    let open = score.lse_last().sub(sink).sigmoid()
+    mean.mul(gates.permute([1, 0, 2]).sigmoid()).mul(open).permute([1, 0, 2]).reshape([t, 3072]).rounded()
+}
+
+/// A matrix of rank 8 with numbers of about the given size, because a large random one takes long to make.
+priv fn random(seed: u64, rows: i32, cols: i32, size: f32) -> Arr needs { Mlx } {
+    let state = seed * 7919 + 17
+    let v: Vec<f32> = []
+    for _i in 0u64..(8 * (rows + cols)).to_u64() {
+        state = (state * 1103515245 + 12345) % 2147483648
+        v.push(((state / 65536 % 2001).to_f32() - 1000.0f32) / 1000.0f32)
+    }
+    let n = (8 * rows).to_u64()
+    Arr.of_f32(v[0..n], [rows, 8]).matmul(Arr.of_f32(v[n..v.len()], [8, cols])).scale(size)
+}
+priv fn sample_attn(seed: u64, full: bool) -> Attn needs { Mlx } {
+    Attn {
+        full, own: random(seed + 1, 2304, 6552, 0.02f32), k: random(seed + 2, 2304, 1024, 0.02f32), v: random(seed + 3, 2304, 1024, 0.02f32),
+        wo: num(0.0f32), k_taps: random(seed + 4, 1024, 4, 0.2f32), v_taps: random(seed + 5, 1024, 4, 0.2f32),
+        k_dyn: random(seed + 6, 2304, 32, 0.005f32), v_dyn: random(seed + 7, 2304, 32, 0.005f32),
+        q_scale: random(seed + 8, 1, 3072, 0.5f32).reshape([24, 128]), r_scale: random(seed + 9, 1, 384, 0.5f32).reshape([24, 16]),
+        rel: random(seed + 10, 16, 1024, 0.1f32), taps: random(seed + 11, 2304, 4, 0.2f32),
+    }
+}
+/// The largest difference, as a part of the largest number in b.
+priv fn apart(a: Arr, b: Arr, n: i32) -> f32 needs { Mlx } fails { MlxError } {
+    let size = b.abs().reshape([n]).max_last().floats(1)?[0]
+    let most = a.sub(b).abs().reshape([n]).max_last().floats(1)?[0]
+    if !(size > 0.0f32) { fail MlxError { message: "nothing to compare" } }
+    most / size
+}
+/// A long step and then single tokens, which pass the end of the 1,024 keys of a sliding window.
+priv fn steps(seed: u64, full: bool, most: f32) needs { Mlx } fails { MlxError } {
+    let a = sample_attn(seed, full)
+    let m1 = Memory.new()
+    let m2 = Memory.new()
+    let pos: u64 = 0
+    for t in [1021i32, 1, 1, 1, 1, 3] {
+        let xin = [random(seed + pos + 20, t, 2304, 0.5f32), random(seed + pos + 21, t, 2304, 0.5f32), random(seed + pos + 22, t, 2304, 0.5f32)]
+        let got = attention(a, xin, mut m1, pos, t)
+        let want = ops_attention(a, xin, mut m2, pos, t)
+        let d = apart(got, want, t * 3072)?
+        if !(d < most) { fail MlxError { message: "off by $d at $pos, full $full" } }
+        pos += t.to_u64()
+    }
+}
+
+test "attention equals the array operations" (seed: u64) {
+    provide { Mlx } {
+        mlx_open()?
+        for full in [false, true] {
+            // Without the rounding, only the order of the sums differs.
+            mlx_precise(true)
+            steps(seed, full, 1e-5f32)?
+            mlx_precise(false)
+            steps(seed, full, 0.005f32)?
+        }
+    }
+}
+test "queries past position 8192 equal the array operations" {
+    provide { Mlx } {
+        mlx_open()?
+        let all = random(3, 2, 6552, 0.5f32)
+        let scale = random(4, 1, 3072, 0.5f32).reshape([24, 128])
+        let tau = num(1.0f32).add(Arr.of_f32([20001.0f32, 20002.0f32], [2]).scale(1.0f32 / 8192.0f32).ln().scale(0.1f32)).reshape([2, 1, 1])
+        let want = ops_clip(all.rounded().slice([0, 0, 2, 3072]).reshape([2, 24, 128]).mul(scale), 22.627416997969522f32).rounded().mul(tau).rounded()
+        let got = queries(true, all, scale.reshape([3072]), Arr.of_u32([20000], [1]), 2).reshape([8, 2, 3, 128]).permute([1, 0, 2, 3])
+        assert apart(got.reshape([2, 24, 128]), want, 6144)? < 0.005f32
+    }
+}
+test "the convolution and the rounding equal the array operations" (seed: u64) {
+    provide { Mlx } {
+        mlx_open()?
+        let x = random(seed, 5, 2304, 1.0f32)
+        let old = random(seed + 1, 3, 2304, 1.0f32).rounded()
+        let taps = random(seed + 2, 2304, 4, 0.3f32)
+        assert apart(x.rounded(), x.to(BF16).to(F32), 11520)? == 0.0f32
+        let r = x.rounded()
+        let want = ops_convolve(r, old, taps, false, 5, 2304)
+        let got = convolve(x, old, taps, 5)
+        assert apart(got.0, want.0.add(r).scale(0.4472135954999579f32).rounded(), 11520)? < 0.005f32
+        assert apart(got.1.rounded(), want.1, 6912)? == 0.0f32
+    }
+}

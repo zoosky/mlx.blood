@@ -165,7 +165,8 @@ pub fn dequantize(w: Arr, scales: Arr, fp8: bool) -> Arr needs { Mlx } { Arr { h
 pub fn gather_qmm(x: Arr, w: Arr, scales: Arr, index: Arr, fp8: bool) -> Arr needs { Mlx } { Arr { h: Mlx.mp_gather_qmm(x.h, w.h, scales.h, index.h, fp8) } }
 
 /// Runs a Metal function on a grid of [columns, rows, columns of a thread group at most]. `source` is its body, with the inputs in0, in1, and so on, and the output out, which
-/// gets the given shape as f32. `header` stands before it. The text is read only the first time that a name is used.
+/// gets the given shape as f32. `header` stands before it. The text is read only the first time that a name is used,
+/// and can call `rounded(x)`, which does the same as `Arr.rounded`.
 pub fn kernel(name: str, header: str, source: str, inputs: [Arr], shape: [i32], grid: [i32]) -> Arr needs { Mlx } {
     let raw: Vec<u64> = [a.h for a in inputs]
     Arr { h: Mlx.mp_kernel(std.bytes.of_str(name), std.bytes.of_str(header), std.bytes.of_str(source), raw, shape, grid) }

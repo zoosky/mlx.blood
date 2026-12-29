@@ -6,6 +6,7 @@
 // Errors are sticky: the first message of MLX is kept, a failed call returns 0, and mp_eval and mp_read report it.
 #include <mlx/c/mlx.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -148,17 +149,8 @@ uint64_t mp_take(uint64_t a, uint64_t index, int32_t axis, bool along) {
 }
 uint64_t mp_where(uint64_t c, uint64_t a, uint64_t b) { RET(mlx_where(&r, at(c), at(a), at(b), gpu)); }
 uint64_t mp_astype(uint64_t a, uint32_t dtype) { RET(mlx_astype(&r, at(a), (mlx_dtype)dtype, gpu)); }
-// To bfloat16 and back, unless mp_precise has turned that off.
 static bool precise;
 void mp_precise(bool on) { precise = on; }
-uint64_t mp_rounded(uint64_t a) {
-    if (precise) RET(mlx_array_set(&r, at(a)));
-    mlx_array b = mlx_array_new(), r = mlx_array_new();
-    int rc = mlx_astype(&b, at(a), MLX_BFLOAT16, gpu);
-    if (!rc) rc = mlx_astype(&r, b, MLX_FLOAT32, gpu);
-    mlx_array_free(b);
-    return put(rc, r);
-}
 uint64_t mp_view(uint64_t a, uint32_t dtype) { RET(mlx_view(&r, at(a), (mlx_dtype)dtype, gpu)); }
 uint64_t mp_from_fp8(uint64_t a, uint32_t dtype) { RET(mlx_from_fp8(&r, at(a), (mlx_dtype)dtype, gpu)); }
 uint64_t mp_concat(const uint64_t *v, size_t n, int32_t axis) {
@@ -185,24 +177,26 @@ uint64_t mp_gather_qmm(uint64_t x, uint64_t w, uint64_t scales, uint64_t index, 
 // A Metal function that the caller brings as text: the body in source, and what stands before it in header. Its inputs are in0, in1,
 // and so on, and its output is out, as f32. The grid has columns, rows, and the most
 // columns of a thread group. The name stands for the text, which is read once.
+// The text can call rounded(x), which rounds to a bfloat16 unless mp_precise has turned that off.
 uint64_t mp_kernel(const uint8_t *name, size_t name_len, const uint8_t *header, size_t header_len, const uint8_t *source, size_t source_len,
                    const uint64_t *in, size_t n, const int32_t *shape, size_t dims, const int32_t *grid, size_t grid_dims) {
-    static struct { char name[32]; mlx_fast_metal_kernel kernel; } made[32];
+    static struct { char name[32]; bool precise; mlx_fast_metal_kernel kernel; } made[32];
     static size_t count;
     char key[32];
     if (grid_dims != 3 || n > 8 || name_len >= sizeof key) BAD("mp_kernel: bad arguments");
     memcpy(key, name, name_len);
     key[name_len] = 0;
     size_t k = 0;
-    while (k < count && strcmp(made[k].name, key)) k++;
+    while (k < count && (strcmp(made[k].name, key) || made[k].precise != precise)) k++;
     if (k == count) {
         if (count == sizeof made / sizeof made[0]) BAD("mp_kernel: too many functions");
-        char *h = strndup((const char *)header, header_len), *s = strndup((const char *)source, source_len);
-        if (!h || !s) abort();
+        char *h, *s = strndup((const char *)source, source_len);
+        if (asprintf(&h, "inline float rounded(float x) { return %s; }\n%.*s", precise ? "x" : "float(bfloat(x))", (int)header_len, (const char *)header) < 0 || !s) abort();
         mlx_vector_string ins = mlx_vector_string_new(), outs = mlx_vector_string_new_value("out");
         for (size_t i = 0; i < n; i++) mlx_vector_string_append_value(ins, (char[]){'i', 'n', (char)('0' + i), 0});
         made[k].kernel = mlx_fast_metal_kernel_new(key, ins, outs, s, h, true, false);
         memcpy(made[k].name, key, sizeof key);
+        made[k].precise = precise;
         mlx_vector_string_free(ins);
         mlx_vector_string_free(outs);
         free(h);
@@ -223,6 +217,15 @@ uint64_t mp_kernel(const uint8_t *name, size_t name_len, const uint8_t *header, 
     mlx_vector_array_free(out);
     mlx_fast_metal_kernel_config_free(config);
     return put(rc, r);
+}
+
+// To bfloat16 and back in one step, unless mp_precise has turned that off.
+uint64_t mp_rounded(uint64_t a) {
+    if (precise) RET(mlx_array_set(&r, at(a)));
+    static const char name[] = "rounded", source[] = "uint i = thread_position_in_grid.x; out[i] = rounded(in0[i]);";
+    int32_t grid[3] = {(int32_t)mlx_array_size(at(a)), 1, 64};
+    return mp_kernel((const uint8_t *)name, sizeof name - 1, NULL, 0, (const uint8_t *)source, sizeof source - 1, &a, 1,
+                     mlx_array_shape(at(a)), mlx_array_ndim(at(a)), grid, 3);
 }
 
 static int32_t eval(const uint64_t *v, size_t n) {

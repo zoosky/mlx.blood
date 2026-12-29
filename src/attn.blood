@@ -1,0 +1,176 @@
+/// Attention, and the short convolutions. The large products are those of MLX, and what stands between them are Metal functions, which
+/// follow attn.cu and state.cu of llama.blood. attn_tests.blood has the same formulas as array operations.
+///
+/// A function rounds what it reads from a product, so the products are stored as they come. T is the number of tokens of a step, and n
+/// that of the keys. Query head 3h + j uses key head h, and queries are in the order [h, token, j].
+namespace mlx
+
+/// Weights are transposed, so that a product is x * W.
+@derive(Copy)
+pub struct Attn {
+    pub full: bool
+    /// The matrices of the queries (3,072 columns), the relative positions (384), the gates (3,072), and the sinks (24), side by side.
+    pub own: Arr
+    pub k: Arr
+    pub v: Arr
+    pub wo: Arr
+    /// Taps by position [1024, 4], the oldest one first. In a FULL layer the products give 4 more per head and token, the newest first.
+    pub k_taps: Arr
+    pub v_taps: Arr
+    pub k_dyn: Arr
+    pub v_dyn: Arr
+    pub q_scale: Arr
+    pub r_scale: Arr
+    pub rel: Arr
+    pub taps: Arr
+}
+
+/// What a visit remembers: keys and values [n, 8, 128], and the last 3 inputs of its 4 convolutions.
+@derive(Copy)
+pub struct Memory { pub k: Arr, pub v: Arr, pub hk: Arr, pub hv: Arr, pub ha: Arr, pub hm: Arr }
+
+pub fn Memory.new() -> Memory needs { Mlx } {
+    let e = zeros([0, 8, 128], F32)
+    let kv = zeros([3, 1024], F32)
+    let x = zeros([3, 2304], F32)
+    Memory { k: e.keep(), v: e.keep(), hk: kv.keep(), hv: kv.keep(), ha: x.keep(), hm: x.keep() }
+}
+
+/// in0 has the 3 rows before the step and those of the step, and in1 the taps.
+priv const CONVOLVE: str = r#"
+    uint col = thread_position_in_grid.x;
+    size_t at = size_t(thread_position_in_grid.y) * 2304 + col;
+    float t = 0, now = rounded(in0[at + 3 * 2304]);
+    for (int i = 0; i < 4; i++) t = fma(rounded(in0[at + i * 2304]), in1[col * 4 + i], t);
+    out[at] = rounded((t + now) * 0.4472135954999579f);
+"#
+
+/// A convolution of keys or values, and then their length. One SIMD group has a head of a token.
+priv const KEYS: str = r#"
+    uint row = thread_position_in_grid.y / 8, head = thread_position_in_grid.y % 8;
+    uint col = head * 128 + thread_position_in_grid.x * 4;
+    size_t at = size_t(row) * 1024 + col;
+    float y[4], sum = 0;
+    for (int k = 0; k < 4; k++) {
+        float t = 0;
+        for (int i = 0; i < 4; i++) {
+            float tap = in1[(col + k) * 4 + i];
+#if FULL
+            tap += rounded(in2[row * 32 + head * 4 + 3 - i]);
+#endif
+            t = fma(rounded(in0[at + i * 1024 + k]), tap, t);
+        }
+        y[k] = rounded((t + rounded(in0[at + 3 * 1024 + k])) * (FULL ? 1.0f / 3.0f : 0.4472135954999579f));
+        sum = fma(y[k], y[k], sum);
+    }
+    sum = simd_sum(sum);
+#if VALUE
+    float size = metal::precise::rsqrt(sum * (1.0f / 128.0f) + 1e-6f);
+#else
+    float size = min(22.627416997969522f / (metal::precise::sqrt(sum) + 1e-6f), 1.0f);
+#endif
+    for (int k = 0; k < 4; k++) out[at + k] = rounded(y[k] * size);
+"#
+
+/// In a FULL layer queries grow with the logarithm of a position past 8,192. in2 has the position of the first token.
+priv const TAU: str = r#"
+inline float tau(uint pos) { return FULL ? 1.0f + 0.1f * metal::precise::log(max(float(pos + 1) * (1.0f / 8192.0f), 1.0f)) : 1.0f; }
+"#
+/// in0 has the rows of the product with `own`, and in1 the scales. The grid has a row for every query.
+priv const QUERIES: str = r#"
+    uint q = thread_position_in_grid.y, rows = threads_per_grid.y / 24, h = q / (3 * rows), row = q / 3 % rows, head = 3 * h + q % 3;
+    uint col = head * 128 + thread_position_in_grid.x * 4;
+    float x[4], sum = 0;
+    for (int k = 0; k < 4; k++) {
+        x[k] = rounded(in0[size_t(row) * 6552 + col + k]) * in1[col + k];
+        sum = fma(x[k], x[k], sum);
+    }
+    float size = min(22.627416997969522f / (metal::precise::sqrt(simd_sum(sum)) + 1e-6f), 1.0f), grow = tau(in2[0] + row);
+    for (int k = 0; k < 4; k++) out[size_t(q) * 128 + thread_position_in_grid.x * 4 + k] = rounded(rounded(x[k] * size) * grow);
+"#
+priv const REACH: str = r#"
+    uint q = thread_position_in_grid.x, rows = threads_per_grid.x / 24, h = q / (3 * rows), row = q / 3 % rows, head = 3 * h + q % 3;
+    float x[16], sum = 0;
+    for (int k = 0; k < 16; k++) {
+        x[k] = rounded(in0[size_t(row) * 6552 + 3072 + head * 16 + k]) * in1[head * 16 + k];
+        sum = fma(x[k], x[k], sum);
+    }
+    float size = min(8.0f / (metal::precise::sqrt(sum) + 1e-6f), 1.0f), grow = tau(in2[0] + row);
+    for (int k = 0; k < 16; k++) out[size_t(q) * 16 + k] = rounded(rounded(x[k] * size) * grow);
+"#
+
+/// The weights of the keys for a query: a softmax, times the part that the sink leaves. in0 has the products of queries and keys, in1 the
+/// biases of the 1,024 distances, in2 the product with `own`, and in3 the number of keys before the step. One SIMD group has a query.
+priv const WEIGH: str = r#"
+    uint q = thread_position_in_grid.y, rows = threads_per_grid.y / 24, h = q / (3 * rows), row = q / 3 % rows, head = 3 * h + q % 3;
+    int n = in0_shape[2], me = int(in3[0] + row), last = min(me + 1, n), first = FULL ? 0 : max(me - 1023, 0);
+    const device float *s = in0 + size_t(q) * n, *bias = in1 + size_t(q) * 1024;
+    device float *o = out + size_t(q) * n;
+    int lane = thread_position_in_grid.x;
+    float top = -INFINITY, sum = 0;
+    #define SCORE(j) (s[j] * 0.08838834764831845f + (me - (j) < 1024 ? rounded(bias[me - (j)]) : 0.0f))
+    for (int j = lane; j < last; j += 32) if (j >= first) top = max(top, SCORE(j));
+    top = simd_max(top);
+    for (int j = lane; j < last; j += 32) if (j >= first) sum += metal::precise::exp(SCORE(j) - top);
+    sum = simd_sum(sum);
+    float sink = rounded(in2[size_t(row) * 6552 + 6528 + head]);
+    float part = 1.0f / (1.0f + metal::precise::exp(sink - top - metal::precise::log(sum))) / sum;
+    for (int j = lane; j < n; j += 32) o[j] = j >= first && j < last ? metal::precise::exp(SCORE(j) - top) * part : 0.0f;
+"#
+
+/// in0 has the sums of the values, and in1 the product with `own`.
+priv const GATE: str = r#"
+    uint col = thread_position_in_grid.x, row = thread_position_in_grid.y, rows = threads_per_grid.y, head = col / 128;
+    float gate = rounded(in1[size_t(row) * 6552 + 3456 + col]);
+    float x = in0[(size_t(head / 3) * 3 * rows + row * 3 + head % 3) * 128 + col % 128];
+    out[size_t(row) * 3072 + col] = rounded(x * (1.0f / (1.0f + metal::precise::exp(-gate))));
+"#
+
+/// The sum over a position and the 3 before it plus the input itself, times 5^-0.5. `old` has the 3 rows before the step, and `taps` is
+/// [2304, 4], the oldest first. Returns the result and the rows for the next step.
+pub fn convolve(x: Arr, old: Arr, taps: Arr, t: i32) -> (Arr, Arr) needs { Mlx } {
+    let all = concat([old, x], 0)
+    (kernel("convolve", "", CONVOLVE, [all, taps], [t, 2304], [2304, t, 64]), all.slice([t, 0, t + 3, 2304]))
+}
+
+priv fn full_as(full: bool) -> str { if full { "#define FULL 1\n" } else { "#define FULL 0\n" } }
+
+/// Clipped queries [8, 3T, 128] from the product with `own`.
+pub fn queries(full: bool, all: Arr, scale: Arr, at: Arr, t: i32) -> Arr needs { Mlx } {
+    kernel("queries_$full", "${full_as(full)}$TAU", QUERIES, [all, scale, at], [8, 3 * t, 128], [32, 24 * t, 32])
+}
+/// The same for the relative positions [24T, 16].
+pub fn reach(full: bool, all: Arr, scale: Arr, at: Arr, t: i32) -> Arr needs { Mlx } {
+    kernel("reach_$full", "${full_as(full)}$TAU", REACH, [all, scale, at], [24 * t, 16], [24 * t, 1, 64])
+}
+
+/// Keys or values [T, 8, 128] from the inputs `x`, and the rows for the next step.
+priv fn Attn.keys(a: Attn, value: bool, x: Arr, old: Arr, t: i32) -> (Arr, Arr) needs { Mlx } {
+    let all = concat([old, x.matmul(if value { a.v } else { a.k })], 0)
+    let inputs: Vec<Arr> = [all, if value { a.v_taps } else { a.k_taps }]
+    if a.full { inputs.push(x.matmul(if value { a.v_dyn } else { a.k_dyn })) }
+    let head = "${full_as(a.full)}#define VALUE ${if value { 1u64 } else { 0u64 }}\n"
+    (kernel("keys_${a.full}_$value", head, KEYS, inputs, [t, 8, 128], [32, 8 * t, 32]), all.slice([t, 0, t + 3, 1024]))
+}
+
+/// The output of the heads [T, 3072] for the inputs of q, k, and v.
+pub fn attention(a: Attn, xin: [Arr], mut m: Memory, pos: u64, t: i32) -> Arr needs { Mlx } {
+    let all = xin[0].matmul(a.own)
+    let at = Arr.of_u32([pos.to_u32()], [1])
+    let q = queries(a.full, all, a.q_scale, at, t)
+    let bias = reach(a.full, all, a.r_scale, at, t).matmul(a.rel)
+    let k = a.keys(false, xin[1], m.hk, t)
+    let v = a.keys(true, xin[2], m.hv, t)
+    m.hk = k.1
+    m.hv = v.1
+    // A sliding window needs the 1,023 rows before the step at most.
+    let past = if a.full { pos.to_i32() } else { std.num.min(pos.to_i32(), 1023i32) }
+    let n = past + t
+    let keys = concat([m.k, k.0], 0)
+    let values = concat([m.v, v.0], 0)
+    m.k = if !a.full && n > 1023 { keys.slice([n - 1023, 0, 0, n, 8, 128]) } else { keys }
+    m.v = if !a.full && n > 1023 { values.slice([n - 1023, 0, 0, n, 8, 128]) } else { values }
+    let s = q.matmul(keys.permute([1, 2, 0]))
+    let p = kernel("weigh_${a.full}", full_as(a.full), WEIGH, [s, bias, all, Arr.of_u32([past.to_u32()], [1])], [8, 3 * t, n], [32, 24 * t, 32])
+    kernel("gate", "", GATE, [p.matmul(values.permute([1, 0, 2])), all], [t, 3072], [3072, t, 64])
+}

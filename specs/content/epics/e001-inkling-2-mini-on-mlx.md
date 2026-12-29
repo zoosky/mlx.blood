@@ -10,7 +10,7 @@ related: ["f001", "f002", "f003", "f004", "f005"]
 
 ## Problem
 
-Inkling 2 Mini runs in llama.blood only on NVIDIA GPUs. mlx.blood runs it on a Mac, but so far as an experiment: token IDs in, token IDs out, one prompt at a time, at about 21 tokens per second.
+Inkling 2 Mini runs in llama.blood only on NVIDIA GPUs. mlx.blood runs it on a Mac, but so far as an experiment: token IDs in, token IDs out, one prompt at a time, at about 28 tokens per second.
 
 ## Target
 

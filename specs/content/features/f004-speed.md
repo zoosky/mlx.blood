@@ -16,7 +16,7 @@ acceptance:
     done: true
   - text: "The checks of F003 pass."
     done: false
-file_refs: ["src/model.blood", "src/mlx_shim.c", "src/quant.blood", "src/quant_tests.blood", "src/mix.blood", "src/mix_tests.blood"]
+file_refs: ["src/model.blood", "src/mlx_shim.c", "src/quant.blood", "src/quant_tests.blood", "src/mix.blood", "src/mix_tests.blood", "src/attn.blood", "src/attn_tests.blood"]
 related: ["e001"]
 ---
 
@@ -29,6 +29,7 @@ The first version made 9 to 11 tokens per second, against 42 to 69 in Ollama on 
 | First version | 8.8 to 10.1 | 2026-12-28 |
 | 1. Quantization of the expert inputs as one Metal function | 14.1 to 14.7 | 2026-12-28 |
 | 2. Mix, norm, and blend as Metal functions | 20.5 to 21.4 | 2026-12-29 |
+| 3. Attention and convolutions as Metal functions | 28.0 | 2026-12-29 |
 
 Every row is 3 runs, each in turn with the build before, with 59 tokens after a prompt of 19 (`./mlx-blood generate M check/ids/p0.json 60`).
 
@@ -85,12 +86,37 @@ In the runs in turn, step 1 made 14.4 to 15.3 tokens per second and step 2 20.5 
 
 The short sequences are slightly worse and the long one is better. A trace of 19 tokens shows how such differences begin. The two builds are nearly equal until one token of visit 1 gets another expert, at a close choice of the 8th. The build before had such a swap too, at another token.
 
+## Step 3: attention
+
+`src/attn.blood` has attention and the convolutions. The large products stay with MLX, and Metal functions do what stands between them.
+
+- The matrices of the queries, the relative positions, the gates, and the sinks have the same input, so they are one matrix and one product.
+- One function each clips the queries, clips the relative positions, makes keys or values with their convolution, turns scores into weights with the softmax and the sink, and applies the gate.
+- The 3 query heads of a key head share one product with its keys. Before, the keys and values were copied 3 times.
+- A Metal function can round to bfloat16 itself, with `rounded(x)` from the shim. It stands for two operations that ran after nearly every step, also in the functions of step 2. `precise` turns it off there too.
+
+In the runs in turn, step 2 made 21.9 to 22.1 tokens per second and step 3 28.0.
+
+| Check | Step 3 | Step 2 |
+| --- | --- | --- |
+| `blood test`, without rounding, 8 seeds, also past the end of the window | Off by less than 1e-5 of the largest value | |
+| Attention of every visit alone, without rounding, against the reference | Equal to 5 decimals in all 48 | The same |
+| `plain` on the 5 sequences: mean KL to the reference | 0.0011 | 0.0015 |
+| `plain`: same first choice as the reference | 159 of 160 | 158 of 160 |
+| Quantized: mean KL to the reference | 0.0071 | 0.0054 |
+| Quantized: same first choice | 155 of 160 | 156 of 160 |
+| Quantized, token by token against one step: same first choice | 156 of 160 | 154 of 160 |
+| 1,294 tokens in `plain`: mean KL to the reference | 0.42 | 0.38 |
+| 1,294 tokens in `plain`: same first choice | 1,136 | 1,140 |
+| The 5 prompts against Ollama, 32 tokens | 1 is the same | 2 are the same |
+
+The reference does not quantize the inputs of the experts, so the quantized rows contain that difference as well. Their mean went up in each of the steps 2 and 3, from 0.0052 to 0.0071, while the checks without quantization show no trend. Rounding explains it, but there is no reference for the whole quantized model to prove that.
+
 ## Next
 
-1. The small operations of attention. MLX has compiled graphs and a built-in attention, but the sink and the position bias may not fit the latter.
-2. `rounded` is two operations each time, and a visit has many. It could be one.
-3. Dense matrices in bfloat16 instead of float32. Not measured: the attempt also converted the weights every time.
-4. Keys and values are copied into a new array for every token and every visit.
+1. The small operations of the experts: the choice of the 8, the activation, and the scales.
+2. Dense matrices in bfloat16 instead of float32. Not measured: the attempt also converted the weights every time.
+3. Keys and values are copied into a new array for every token and every visit.
 
 ## Also open
 

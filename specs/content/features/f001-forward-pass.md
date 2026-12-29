@@ -32,7 +32,7 @@ The last acceptance item is open on purpose: 3 of 5 prompts are identical, and t
 
 All runs: 2026-12-28, Apple M3 Ultra with 96 GB, Blood 0.0.26, mlx-c 0.8.0, MLX 0.33.0, `transformers` 5.27.1 with torch 2.16.0. `M` is the snapshot directory of the model. `check/README.md` has every command in order. The comparison scripts were not run again after the code moved here; `bridge` and one prompt were, with the same tokens.
 
-These are the results of the first version. [F004](/features/f004-speed) changed the quantization of the expert inputs and the depth mix, and has the results since then.
+These are the results of the first version. [F004](/features/f004-speed) changed the quantization of the expert inputs, the depth mix, and attention, and has the results since then.
 
 ## Results
 

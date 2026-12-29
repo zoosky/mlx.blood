@@ -56,7 +56,7 @@ priv const NORM: str = r#"
     for (int k = 0; k < 8; k++) v[0] = fma(in0[at + k], in0[at + k], v[0]);
     total<1>(v, sh, simdgroup_index_in_threadgroup, simdgroups_per_threadgroup);
     float inv = metal::precise::rsqrt(fma(v[0], 1.0f / 2304.0f, 1e-6f));
-    for (int k = 0; k < 8; k++) out[at + k] = in0[at + k] * inv * in1[col + k];
+    for (int k = 0; k < 8; k++) out[at + k] = rounded(in0[at + k] * inv * in1[col + k]);
 "#
 
 /// Both rows normalized, one after the other.
@@ -72,8 +72,8 @@ priv const PAIR: str = r#"
     total<2>(v, sh, simdgroup_index_in_threadgroup, simdgroups_per_threadgroup);
     for (int i = 0; i < 2; i++) v[i] = metal::precise::rsqrt(fma(v[i], 1.0f / 2304.0f, 1e-6f));
     for (int k = 0; k < 8; k++) {
-        out[row * 4608 + col + k] = in0[at + k] * v[0];
-        out[row * 4608 + 2304 + col + k] = in1[at + k] * v[1];
+        out[row * 4608 + col + k] = rounded(in0[at + k] * v[0]);
+        out[row * 4608 + 2304 + col + k] = rounded(in1[at + k] * v[1]);
     }
 "#
 
@@ -89,7 +89,7 @@ priv const BLEND: str = r#"
     }
     total<1>(v, sh, simdgroup_index_in_threadgroup, simdgroups_per_threadgroup);
     float inv = metal::precise::rsqrt(fma(v[0], 1.0f / 2304.0f, 1e-6f));
-    for (int k = 0; k < 8; k++) out[at + k] = x[k] * inv * in4[col + k];
+    for (int k = 0; k < 8; k++) out[at + k] = rounded(x[k] * inv * in4[col + k]);
 "#
 
 /// Depth attention over up to 7 blocks [t, 2304]: each divided by its RMS, and weighted by a softmax over their products with the query.
@@ -101,9 +101,9 @@ pub fn mix(blocks: [Arr], query: Arr, t: i32) -> Arr needs { Mlx } {
     inputs.push(query)
     kernel("mix$n", "constant constexpr int N = $n;$TOTAL", "const device float *from[N] = {$list}, *query = in$n;$MIX", inputs, [t, 2304], [288, t, 288])
 }
-/// Every row divided by its root mean square, times `weight`.
+/// Every row divided by its root mean square, times `weight`, rounded.
 pub fn rms_norm(x: Arr, weight: Arr, t: i32) -> Arr needs { Mlx } { kernel("rms_norm", TOTAL, NORM, [x, weight], [t, 2304], [288, t, 288]) }
-/// The rows of a and b divided by their root mean squares, side by side.
+/// The rows of a and b divided by their root mean squares, side by side, rounded.
 pub fn rms_pair(a: Arr, b: Arr, t: i32) -> Arr needs { Mlx } { kernel("rms_pair", TOTAL, PAIR, [a, b], [t, 4608], [288, t, 288]) }
 /// (1 - tanh(forget)) * x + tanh(gain) * message, as `rms_norm` returns it.
 pub fn gated(x: Arr, message: Arr, forget: Arr, gain: Arr, weight: Arr, t: i32) -> Arr needs { Mlx } {

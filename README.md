@@ -36,6 +36,7 @@ This prints the time and the new token IDs. `blood_cpp tokenize` of llama.blood 
 | `src/weights.blood` | Reads the safetensors file |
 | `src/model.blood` | The model |
 | `src/quant.blood` | The quantization of the expert inputs, as Metal functions |
+| `src/attn.blood` | Attention and the convolutions, with Metal functions between the products |
 | `src/mix.blood` | The depth mix, the norms, and the blend with a message, as Metal functions |
 | `src/decode.blood` | A decoder of the expert weights on the CPU, to check MLX |
 | `check/` | Comparisons with other implementations, see its README |
@@ -48,8 +49,8 @@ Run `cd specs && accent serve` and open <https://127.0.0.1:4431>. `accent valida
 ## State
 
 - Compared with the `transformers` implementation, the logits differ no more than that implementation differs from itself when its input is disturbed slightly. This was measured without the quantization of the expert inputs, which `transformers` does not have.
-- With that quantization, which is the default here, 2 of 5 prompts give the same 32 tokens as Ollama. The others part at close choices, where rounding decides.
-- About 21 tokens per second on an M3 Ultra, against 42 to 69 in Ollama.
+- With that quantization, which is the default here, 1 of 5 prompts gives the same 32 tokens as Ollama. The others part at close choices, where rounding decides.
+- About 28 tokens per second on an M3 Ultra, against 42 to 69 in Ollama.
 - Positions from 8,192 on are not tested.
 
 ---
