@@ -16,7 +16,7 @@ acceptance:
     done: true
   - text: "The checks of F003 pass."
     done: false
-file_refs: ["src/model.blood", "src/mlx_shim.c", "src/quant.blood", "src/quant_tests.blood", "src/mix.blood", "src/mix_tests.blood", "src/attn.blood", "src/attn_tests.blood"]
+file_refs: ["src/model.blood", "src/mlx_shim.c", "src/quant.blood", "src/quant_tests.blood", "src/mix.blood", "src/mix_tests.blood", "src/attn.blood", "src/attn_tests.blood", "src/experts.blood", "src/experts_tests.blood"]
 related: ["e001"]
 ---
 
@@ -30,6 +30,7 @@ The first version made 9 to 11 tokens per second, against 42 to 69 in Ollama on 
 | 1. Quantization of the expert inputs as one Metal function | 14.1 to 14.7 | 2026-12-28 |
 | 2. Mix, norm, and blend as Metal functions | 20.5 to 21.4 | 2026-12-29 |
 | 3. Attention and convolutions as Metal functions | 28.0 | 2026-12-29 |
+| 4. The rest of the experts as Metal functions | 30.0 to 30.5 | 2026-12-29 |
 
 Every row is 3 runs, each in turn with the build before, with 59 tokens after a prompt of 19 (`./mlx-blood generate M check/ids/p0.json 60`).
 
@@ -112,10 +113,34 @@ In the runs in turn, step 2 made 21.9 to 22.1 tokens per second and step 3 28.0.
 
 The reference does not quantize the inputs of the experts, so the quantized rows contain that difference as well. Their mean went up in each of the steps 2 and 3, from 0.0052 to 0.0071, while the checks without quantization show no trend. Rounding explains it, but there is no reference for the whole quantized model to prove that.
 
+## Step 4: the rest of the experts
+
+`src/experts.blood` has one Metal function each for the choice of the 8 experts with their weights, the activation, the sum, and the largest size of a row. In a tie the expert with the lower number wins, as in the CUDA kernels.
+
+In the runs in turn, step 3 made 27.6 to 27.9 tokens per second and step 4 30.0 to 30.5. That is a smaller gain than those before.
+
+| Check | Step 4 | Step 3 |
+| --- | --- | --- |
+| `blood test`, 8 seeds: the choice of the experts | Equal, and the weights off by less than 2e-6 | |
+| `blood test`, 8 seeds, without rounding: activation and sum | Off by less than 3e-6 of the largest value | |
+| Experts of every visit alone, without rounding, against the reference: median error | 0.00336 | 0.00336 |
+| `plain` on the 5 sequences: mean KL to the reference | 0.0011 | 0.0011 |
+| `plain`: same first choice as the reference | 160 of 160 | 159 of 160 |
+| Quantized: mean KL to the reference | 0.0068 | 0.0071 |
+| Quantized: same first choice | 155 of 160 | 155 of 160 |
+| Quantized, token by token against one step: same first choice | 151 of 160 | 156 of 160 |
+| 1,294 tokens in `plain`: mean KL to the reference | 0.50 | 0.42 |
+| 1,294 tokens in `plain`: same first choice | 1,125 | 1,136 |
+| The 5 prompts against Ollama, 32 tokens | 1 is the same | 1 is the same |
+
+The long text gave 0.46, 0.38, 0.42, and 0.50 in the 4 steps, and the reference with a slightly disturbed embedding is at 0.45. So these numbers do not tell the steps apart.
+
+A token now takes 32 ms: 2 ms to build the graph and 30 ms to evaluate it. The large products took about 11 ms in the measurement of the first version, without the last projection of attention.
+
 ## Next
 
-1. The small operations of the experts: the choice of the 8, the activation, and the scales.
-2. Dense matrices in bfloat16 instead of float32. Not measured: the attempt also converted the weights every time.
+1. Find out what fills the other part of the 30 ms: the GPU itself, waits between dependent operations, or the CPU that sends them. A GPU trace can tell.
+2. Dense matrices in bfloat16 instead of float32, which halves what the GPU has to read for them. Not measured: the attempt also converted the weights every time.
 3. Keys and values are copied into a new array for every token and every visit.
 
 ## Also open

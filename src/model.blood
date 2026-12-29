@@ -5,20 +5,15 @@ namespace mlx
 pub const VISITS: u64 = 48
 priv const LAYERS: u64 = 24
 priv const D: i32 = 2304
-priv const NE: i32 = 1152
 priv const VOCAB: i32 = 200058
 
 /// A message controller: down to rank 64, and up to the gain and the forget values.
 @derive(Copy)
 priv struct Control { down: Arr, gain: Arr, forget: Arr, query: Arr }
 
-@derive(Copy)
-priv struct Expert { code: Arr, scale: Arr, amax: Arr, den: Arr }
-
 /// Weights are transposed, so that a product is x * W.
 priv struct Layer {
     full: bool
-    fp8: bool
     attn: Attn
     mlp_taps: Arr
     /// One of each, or in a FULL layer those of q, k, and v.
@@ -26,10 +21,7 @@ priv struct Layer {
     queries: Vec<Arr>
     mlp_norm: Arr
     mlp_query: Arr
-    router: Arr
-    shift: Arr
-    up: Expert
-    down: Expert
+    moe: Experts
     /// Of q, k, v, and the MLP. Empty outside the loop.
     ctrl: Vec<Control>
 }
@@ -135,7 +127,7 @@ priv fn Model.layer(w: Weights, l: u64, cross: Arr, cross_kv: Arr) -> Layer need
     for p in parts { p.free() }
     mlx_release(mark)
     Layer {
-        full, fp8, norms, queries, ctrl,
+        full, norms, queries, ctrl,
         attn: Attn {
             full,
             own,
@@ -154,10 +146,13 @@ priv fn Model.layer(w: Weights, l: u64, cross: Arr, cross_kv: Arr) -> Layer need
         mlp_taps: w.rows("$n.mlp_sconv.weight")?.reshape([D, 4]).keep(),
         mlp_norm: w.rows("$n.mlp_norm.weight")?,
         mlp_query: w.rows("model.llm.attn_res.mlp_queries.$l")?,
-        router: w.dense("$n.mlp.gate.weight")?,
-        shift: w.rows("$n.mlp.gate.bias")?,
-        up: w.expert("$n.mlp.experts.w13_weight", fp8)?,
-        down: w.expert("$n.mlp.experts.w2_weight", fp8)?,
+        moe: Experts {
+            fp8,
+            router: w.dense("$n.mlp.gate.weight")?,
+            shift: w.rows("$n.mlp.gate.bias")?,
+            up: w.expert("$n.mlp.experts.w13_weight", fp8)?,
+            down: w.expert("$n.mlp.experts.w2_weight", fp8)?,
+        },
     }
 }
 
@@ -194,32 +189,8 @@ priv fn blend(dest: Arr, bank: [Arr], c: Control, norm: Arr, t: i32) -> Arr need
 /// The numbers that the experts of a visit get for the inputs x, with the scale of the row put back.
 pub fn quantized(v: u64, x: Arr, t: i32) -> Arr needs { Mlx } {
     if visit_layer(v) >= 20 { return quant_mxfp8(x, t, D, [t, D]) }
-    let top = x.abs().max_last()
-    quant_nvfp4(x, top, t, D, [t, D]).mul(top.scale(1.0f32 / 1536.0f32))
-}
-
-/// What an NVFP4 product is multiplied with: the scale of the input row and that of the expert.
-priv fn Expert.size(e: Expert, id: Arr, top: Arr, t: i32) -> Arr needs { Mlx } { top.mul(e.amax.take(id, 0).reshape([t, 8, 1])).div(e.den.scale(1536.0f32)) }
-
-/// The sum of 8 of 128 experts per token. An expert is W2 * act(W13 * x), with gate and up channels in turn.
-priv fn experts(l: Layer, x: Arr, t: i32, plain: bool) -> Arr needs { Mlx } {
-    let z = x.matmul(l.router)
-    let id = z.sigmoid().add(l.shift).neg().argsort_last().slice([0, 0, t, 8]).to(U32)
-    let picked = z.take_along(id, 1)
-    let ls = picked.neg().exp().log1p().neg()
-    let gamma = ls.sub(ls.lse_last()).exp().scale(8.0f32).reshape([t, 8, 1])
-    // The scale of a row, which its codes leave out. 1536 undoes the division in `size`.
-    let top = if plain { num(1536.0f32).broadcast([t, 1]) } else { x.abs().max_last() }
-    let qx = if plain { x.reshape([t, 1, 1, D]) } else if l.fp8 { quant_mxfp8(x, t, D, [t, 1, 1, D]) } else { quant_nvfp4(x, top, t, D, [t, 1, 1, D]) }
-    let up = gather_qmm(qx, l.up.code, l.up.scale, id, l.fp8).reshape([t, 8, D])
-    let o = (if l.fp8 { up } else { up.mul(l.up.size(id, top.reshape([t, 1, 1]), t)) }).rounded().reshape([t, 8, NE, 2])
-    let gate = o.slice([0, 0, 0, 0, t, 8, NE, 1]).reshape([t, 8, NE])
-    let wide = o.slice([0, 0, 0, 1, t, 8, NE, 2]).reshape([t, 8, NE])
-    let y = gate.scale(0.25f32).tanh().scale(4.0f32).mul(gate.sigmoid()).mul(wide.scale(0.04f32).tanh().scale(25.0f32)).mul(gamma).rounded()
-    let most = if plain { num(1536.0f32).broadcast([t, 8, 1]) } else { y.abs().max_last() }
-    let qy = if plain { y.reshape([t, 8, 1, NE]) } else if l.fp8 { quant_mxfp8(y, 8 * t, NE, [t, 8, 1, NE]) } else { quant_nvfp4(y, most, 8 * t, NE, [t, 8, 1, NE]) }
-    let down = gather_qmm(qy, l.down.code, l.down.scale, id, l.fp8).reshape([t, 8, D])
-    (if l.fp8 { down } else { down.mul(l.down.size(id, most, t)) }).rounded().sum(1).rounded()
+    let top = largest(x, t, D)
+    quant_nvfp4(x, top, t, D, [t, D]).mul(top.reshape([t, 1]).scale(1.0f32 / 1536.0f32))
 }
 
 priv fn Stream.note(mut s: Stream, v: u64, name: str, a: Arr) { if s.tracing { s.trace.push(("$v.$name", a)) } }
@@ -233,7 +204,7 @@ pub fn Model.alone(m: Model, v: u64, xin: [Arr], min: Arr, t: i32, plain: bool) 
     let mem = fresh.mem[v]
     let wo = attention(l.attn, xin, mut mem, 0, t).matmul(l.attn.wo).rounded()
     for a in fresh.held() { a.free() }
-    (wo, experts(l, min, t, plain))
+    (wo, experts(l.moe, min, t, plain))
 }
 
 /// Runs the tokens as one step and returns the logits of the last one, or of all of them.
@@ -266,7 +237,7 @@ pub fn Model.step(m: Model, mut s: Stream, ids: [u32], all: bool) -> Arr needs {
         stack.push(run)
         let y = mix(stack, l.mlp_query, t)
         let min = if looped { blend(y, bank, l.ctrl[3], l.mlp_norm, t) } else { rms_norm(y, l.mlp_norm, t) }
-        let sums = experts(l, min, t, s.plain)
+        let sums = experts(l.moe, min, t, s.plain)
         let cm = convolve(sums, mem.hm, l.mlp_taps, t)
         mem.hm = cm.1
         s.mem[v] = mem

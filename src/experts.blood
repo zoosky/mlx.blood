@@ -1,0 +1,98 @@
+/// The mixture of experts: 8 of 128 experts per token. An expert is W2 * act(W13 * x), with gate and up channels in turn. The packed
+/// products are those of MLX, and what stands between them are Metal functions, which follow moe.cu of llama.blood. experts_tests.blood
+/// has the same formulas as array operations.
+namespace mlx
+
+/// The packed matrices of all experts. In NVFP4 a product is multiplied with amax / den of its expert.
+@derive(Copy)
+pub struct Expert { pub code: Arr, pub scale: Arr, pub amax: Arr, pub den: Arr }
+
+@derive(Copy)
+pub struct Experts { pub fp8: bool, pub router: Arr, pub shift: Arr, pub up: Expert, pub down: Expert }
+
+/// The 8 experts of a row and their weights. in0 has the logits, and in1 a shift for each expert. The lower number wins a tie.
+priv const ROUTE: str = r#"
+    threadgroup float key[128], ls[8];
+    threadgroup uint id[8];
+    uint e = thread_position_in_grid.x, row = thread_position_in_grid.y;
+    float z = in0[size_t(row) * 128 + e], mine = 1.0f / (1.0f + metal::precise::exp(-z)) + in1[e];
+    key[e] = mine;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint rank = 0;
+    for (uint j = 0; j < 128; j++) rank += key[j] > mine || (key[j] == mine && j < e);
+    if (rank < 8) {
+        id[rank] = e;
+        ls[rank] = min(z, 0.0f) - log1p(metal::precise::exp(-fabs(z)));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (e < 8) {
+        float top = ls[0], sum = 0;
+        for (int k = 1; k < 8; k++) top = max(top, ls[k]);
+        for (int k = 0; k < 8; k++) sum += metal::precise::exp(ls[k] - top);
+        out[row * 16 + e] = id[e];
+        out[row * 16 + 8 + e] = metal::precise::exp(ls[e] - top) / sum * 8.0f;
+    }
+"#
+
+/// What a product of an expert is multiplied with. in1 has the experts of a row, in2 and in3 are amax and den, and in4 has the largest
+/// size of the input, which its codes leave out.
+priv const SIZE: str = r#"
+#if SCALED
+#define SIZE(row, k, at) (in4[at] * in2[uint(in1[(row) * 16 + (k)])] * (1.0f / (1536.0f * in3[0])))
+#else
+#define SIZE(row, k, at) 1.0f
+#endif
+"#
+/// 4 tanh(gate / 4) * sigmoid(gate) * 25 tanh(up / 25) * weight.
+priv const ACTIVATE: str = r#"
+    uint col = thread_position_in_grid.x, at = thread_position_in_grid.y, row = at / 8, k = at % 8;
+    size_t from = size_t(at) * 2304 + 2 * col;
+    float size = SIZE(row, k, row), gate = rounded(in0[from] * size), wide = rounded(in0[from + 1] * size);
+    float y = 4.0f * metal::precise::tanh(gate * 0.25f) * (1.0f / (1.0f + metal::precise::exp(-gate)));
+    out[size_t(at) * 1152 + col] = rounded(y * (25.0f * metal::precise::tanh(wide * 0.04f)) * in1[row * 16 + 8 + k]);
+"#
+priv const GATHER: str = r#"
+    uint col = thread_position_in_grid.x, row = thread_position_in_grid.y;
+    float sum = 0;
+    for (uint k = 0; k < 8; k++) sum += rounded(in0[(size_t(row) * 8 + k) * 2304 + col] * SIZE(row, k, row * 8 + k));
+    out[size_t(row) * 2304 + col] = rounded(sum);
+"#
+priv const LARGEST: str = r#"
+    uint row = thread_position_in_grid.y, cols = in0_shape[1];
+    float m = 0;
+    for (uint i = thread_position_in_grid.x; i < cols; i += 32) m = max(m, fabs(in0[size_t(row) * cols + i]));
+    m = simd_max(m);
+    if (thread_position_in_grid.x == 0) out[row] = m;
+"#
+
+/// The largest size in every row.
+pub fn largest(x: Arr, rows: i32, cols: i32) -> Arr needs { Mlx } { kernel("largest", "", LARGEST, [x.reshape([rows, cols])], [rows], [32, rows, 32]) }
+
+/// For every row of logits the numbers of its 8 experts, and then their weights: [t, 16].
+pub fn route(z: Arr, shift: Arr, t: i32) -> Arr needs { Mlx } { kernel("route", "", ROUTE, [z, shift], [t, 16], [128, t, 128]) }
+
+priv fn Expert.with(e: Expert, fp8: bool, product: Arr, chosen: Arr, top: Arr) -> Vec<Arr> needs { Mlx } {
+    if fp8 { [product, chosen] } else { [product, chosen, e.amax.reshape([128]), e.den.reshape([1]), top] }
+}
+priv fn size_as(fp8: bool) -> str { if fp8 { "#define SCALED 0\n$SIZE" } else { "#define SCALED 1\n$SIZE" } }
+
+/// The input of the second product [8t, 1152], from the first one [8t, 2304].
+pub fn Expert.activate(e: Expert, fp8: bool, up: Arr, chosen: Arr, top: Arr, t: i32) -> Arr needs { Mlx } {
+    kernel("activate_$fp8", size_as(fp8), ACTIVATE, e.with(fp8, up, chosen, top), [8 * t, 1152], [1152, 8 * t, 64])
+}
+/// The sum of the 8 experts, from the second product [8t, 2304].
+pub fn Expert.gather(e: Expert, fp8: bool, down: Arr, chosen: Arr, top: Arr, t: i32) -> Arr needs { Mlx } {
+    kernel("gather_$fp8", size_as(fp8), GATHER, e.with(fp8, down, chosen, top), [t, 2304], [2304, t, 64])
+}
+
+pub fn experts(l: Experts, x: Arr, t: i32, plain: bool) -> Arr needs { Mlx } {
+    let chosen = route(x.matmul(l.router), l.shift, t)
+    let id = chosen.slice([0, 0, t, 8]).to(U32)
+    // The scale of a row, which its codes leave out. 1536 undoes the division in SIZE.
+    let top = if plain { num(1536.0f32).broadcast([t]) } else { largest(x, t, 2304) }
+    let qx = if plain { x.reshape([t, 1, 1, 2304]) } else if l.fp8 { quant_mxfp8(x, t, 2304, [t, 1, 1, 2304]) } else { quant_nvfp4(x, top, t, 2304, [t, 1, 1, 2304]) }
+    let y = l.up.activate(l.fp8, gather_qmm(qx, l.up.code, l.up.scale, id, l.fp8), chosen, top, t)
+    let most = if plain { num(1536.0f32).broadcast([8 * t]) } else { largest(y, 8 * t, 1152) }
+    let qy = if plain { y.reshape([t, 8, 1, 1152]) } else if l.fp8 { quant_mxfp8(y, 8 * t, 1152, [t, 8, 1, 1152]) } else { quant_nvfp4(y, most, 8 * t, 1152, [t, 8, 1, 1152]) }
+    l.down.gather(l.fp8, gather_qmm(qy, l.down.code, l.down.scale, id, l.fp8), chosen, most, t)
+}

@@ -1,0 +1,69 @@
+/// The functions of experts.blood against the same formulas written as array operations. Needs a GPU, and no model.
+namespace mlx
+
+/// Independent numbers up to `size`, unlike those of `random` in attn_tests.blood.
+priv fn noise(seed: u64, shape: [i32], size: f32) -> Arr needs { Mlx } {
+    let state = seed * 7919 + 17
+    let n: i32 = 1
+    for d in shape { n *= d }
+    let v: Vec<f32> = []
+    for _i in 0u64..n.to_u64() {
+        state = (state * 1103515245 + 12345) % 2147483648
+        v.push(((state / 65536 % 20001).to_f32() - 10000.0f32) / 10000.0f32 * size)
+    }
+    Arr.of_f32(v, shape)
+}
+priv fn ops_size(e: Expert, id: Arr, top: Arr, t: i32) -> Arr needs { Mlx } { top.mul(e.amax.take(id, 0).reshape([t, 8, 1])).div(e.den.scale(1536.0f32)) }
+/// The largest difference, as a part of the largest number in b.
+priv fn gap(a: Arr, b: Arr, n: i32) -> f32 needs { Mlx } fails { MlxError } {
+    let size = b.abs().reshape([n]).max_last().floats(1)?[0]
+    let most = a.sub(b).abs().reshape([n]).max_last().floats(1)?[0]
+    if !(size > 0.0f32) { fail MlxError { message: "nothing to compare" } }
+    most / size
+}
+
+test "the choice of the experts equals the array operations" (seed: u64) {
+    provide { Mlx } {
+        mlx_open()?
+        let z = noise(seed, [7, 128], 12.0f32)
+        let shift = noise(seed + 1, [128], 0.3f32)
+        let id = z.sigmoid().add(shift).neg().argsort_last().slice([0, 0, 7, 8]).to(U32)
+        let ls = z.take_along(id, 1).neg().exp().log1p().neg()
+        let got = route(z, shift, 7)
+        assert gap(got.slice([0, 0, 7, 8]), id.to(F32), 56)? == 0.0f32
+        assert gap(got.slice([0, 8, 7, 16]), ls.sub(ls.lse_last()).exp().scale(8.0f32), 56)? < 2e-6f32
+        // All alike: the 8 lowest numbers win, with the same weight.
+        let same = route(zeros([1, 128], F32), zeros([128], F32), 1).floats(16)?
+        for i in 0u64..8 { assert same[i] == i.to_f32() && same[8 + i] == 1.0f32 }
+    }
+}
+test "the activation and the sum equal the array operations" (seed: u64) {
+    provide { Mlx } {
+        mlx_open()?
+        let t: i32 = 3
+        let none = num(0.0f32)
+        let e = Expert { code: none, scale: none, amax: noise(seed + 2, [128], 0.3f32).abs(), den: num(2688.0f32) }
+        let chosen = route(noise(seed, [t, 128], 4.0f32), noise(seed + 1, [128], 0.3f32), t)
+        let id = chosen.slice([0, 0, t, 8]).to(U32)
+        let weight = chosen.slice([0, 8, t, 16]).reshape([t, 8, 1])
+        let top = noise(seed + 3, [t], 5.0f32).abs()
+        let most = noise(seed + 4, [8 * t], 5.0f32).abs()
+        for precise in [true, false] {
+            mlx_precise(precise)
+            let limit = if precise { 3e-6f32 } else { 0.005f32 }
+            for fp8 in [false, true] {
+                let up = noise(seed + 5, [t, 8, 2304], if fp8 { 20.0f32 } else { 6e7f32 })
+                let o = (if fp8 { up } else { up.mul(ops_size(e, id, top.reshape([t, 1, 1]), t)) }).rounded().reshape([t, 8, 1152, 2])
+                let gate = o.slice([0, 0, 0, 0, t, 8, 1152, 1]).reshape([t, 8, 1152])
+                let wide = o.slice([0, 0, 0, 1, t, 8, 1152, 2]).reshape([t, 8, 1152])
+                let y = gate.scale(0.25f32).tanh().scale(4.0f32).mul(gate.sigmoid()).mul(wide.scale(0.04f32).tanh().scale(25.0f32)).mul(weight).rounded()
+                assert gap(e.activate(fp8, up, chosen, top, t).reshape([t, 8, 1152]), y, 8 * t * 1152)? < limit
+                let sum = (if fp8 { up } else { up.mul(ops_size(e, id, most.reshape([t, 8, 1]), t)) }).rounded().sum(1).rounded()
+                assert gap(e.gather(fp8, up, chosen, most, t), sum, t * 2304)? < limit
+            }
+        }
+        mlx_precise(false)
+        let x = noise(seed + 6, [5, 2304], 3.0f32)
+        assert gap(largest(x, 5, 2304), x.abs().max_last().reshape([5]), 5)? == 0.0f32
+    }
+}
