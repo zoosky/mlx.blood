@@ -1,0 +1,349 @@
+/// Text to tokens and back, from the tokenizer.json of the model: byte-level BPE where the token ID is the rank of the merge.
+/// Adapted from tokenizer.blood of llama.blood. The classes of characters are those of the reference library, see unicode.blood.
+namespace mlx
+
+priv const NO_RANK: u32 = 4_294_967_295
+
+pub struct Tokenizer {
+    /// The bytes of each token to its ID, without the special ones.
+    rank: Map<Vec<u8>, u32>
+    /// The bytes of each token, by ID.
+    vocab: Vec<Vec<u8>>
+    special: Map<str, u32>
+    /// The special tokens start here.
+    pub first_special: u32
+}
+
+/// Length of the UTF-8 sequence that starts with byte `b`, or 0 for a byte that cannot start one.
+priv fn utf8_len(b: u8) -> u64 {
+    if b < 0x80 { return 1 }
+    if b >= 0xC2 && b < 0xE0 { return 2 }
+    if b >= 0xE0 && b < 0xF0 { return 3 }
+    if b >= 0xF0 && b < 0xF5 { return 4 }
+    0
+}
+/// The code point at `at` of valid UTF-8.
+priv fn cp_at(b: [u8], at: u64, len: u64) -> u32 {
+    let c = b[at].to_u32()
+    if len == 1 { return c }
+    let cp = if len == 2 { c & 0x1F } else if len == 3 { c & 0x0F } else { c & 0x07 }
+    for i in 1u64..len { cp = (cp << 6) | (b[at + i].to_u32() & 0x3F) }
+    cp
+}
+
+/// Appends the bytes that a text of the vocabulary stands for. It writes the bytes that are not visible characters as 256, 257, ...
+/// Returns false if a character stands for no byte.
+priv fn push_raw(text: str, mut out: Vec<u8>) -> bool {
+    let b = std.bytes.of_str(text)
+    let i: u64 = 0
+    while i < b.len() {
+        let len = utf8_len(b[i])
+        let cp = cp_at(b, i, len)
+        i += len
+        let plain = (cp >= 33 && cp < 127) || (cp >= 161 && cp < 173) || (cp >= 174 && cp < 256)
+        let byte = if plain { cp } else if cp < 256 || cp >= 324 { return false } else if cp < 289 { cp - 256 } else if cp < 323 { cp - 289 + 127 } else { 173u32 }
+        out.push(byte.to_u8())
+    }
+    true
+}
+
+/// The split into words that `split_end` implements.
+priv const SPLIT: str = "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
+
+priv fn json_text(raw: [u8]) -> str fails { std.json.Bad, std.Malformed } {
+    let text = std.text.from_utf8_slice(raw)?
+    if text.contains("\\") { std.json.decode<str>("\"$text\"")? } else { text }
+}
+
+pub fn Tokenizer.open(dir: str) -> Tokenizer needs { std.sys.Fs } fails { MlxError } {
+    let path = "$dir/tokenizer.json"
+    let data = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => fail MlxError { message: "cannot read $path" } }
+    let tok = Tokenizer { rank: Map.new(), vocab: [], special: Map.new(), first_special: NO_RANK }
+    try {
+        let c = std.json.Cursor.new(data)
+        let steps = c.field("pre_tokenizer")?.field("pretokenizers")?
+        let .Some(first) = steps.next_elem()? else { fail MlxError { message: "$path has no split into words" } }
+        if first.field("pattern")?.field("Regex")?.as_str()? != SPLIT { fail MlxError { message: "$path has an unknown split into words" } }
+        let model = c.field("model")?
+        if model.field("type")?.as_str()? != "BPE" { fail MlxError { message: "$path is not a BPE tokenizer" } }
+        let words = model.field("vocab")?
+        while words.next_field()? is .Some(f) {
+            let id = f.value.as_u64()?
+            let bytes: Vec<u8> = []
+            if id > 1_000_000 || !push_raw(json_text(f.key_raw)?, mut bytes) { fail MlxError { message: "$path has the bad token $id" } }
+            while tok.vocab.len() <= id { tok.vocab.push([]) }
+            tok.rank.insert(bytes.clone(), id.to_u32())
+            tok.vocab[id] = move bytes
+        }
+        let added = c.field("added_tokens")?
+        while added.next_elem()? is .Some(x) {
+            let id = x.field("id")?.as_u64()?
+            if id > 1_000_000 || id < tok.rank.len() { fail MlxError { message: "$path has the bad special token $id" } }
+            tok.special.insert(x.field("content")?.as_str()?, id.to_u32())
+            tok.first_special = std.num.min(tok.first_special, id.to_u32())
+        }
+        // The encoder merges the pair with the lowest ID first, so the IDs of the merges must never go down.
+        let merges = model.field("merges")?
+        let last: u32 = 0
+        let key: Vec<u8> = []
+        while merges.next_elem()? is .Some(m) {
+            key.clear()
+            let pair = m
+            while pair.next_elem()? is .Some(part) {
+                if !push_raw(json_text(part.as_str_raw()?)?, mut key) { fail MlxError { message: "$path has a bad merge after token $last" } }
+            }
+            let .Some(id) = tok.rank.lookup(key) else { fail MlxError { message: "$path merges to an unknown token after $last" } }
+            if id < last { fail MlxError { message: "$path has merges that are not in the order of the tokens" } }
+            last = id
+        }
+    } catch {
+        std.json.Bad { .. } => fail MlxError { message: "$path is not a tokenizer.json" },
+        std.Malformed { .. } => fail MlxError { message: "$path is not UTF-8" },
+        MlxError { message } => fail MlxError { message },
+    }
+    tok.complete()?
+    tok
+}
+
+/// A tokenizer for tests: the 256 bytes, then `words`, then `special`.
+pub fn Tokenizer.of(words: [str], special: [str]) -> Tokenizer {
+    let tok = Tokenizer { rank: Map.new(), vocab: [], special: Map.new(), first_special: 0 }
+    for b in 0u32..256 { tok.vocab.push([b.to_u8()]) }
+    for w in words { tok.vocab.push(std.bytes.of_str(w)) }
+    for i in 0u64..tok.vocab.len() { tok.rank.insert(tok.vocab[i].clone(), i.to_u32()) }
+    tok.first_special = tok.vocab.len().to_u32()
+    for i in 0u64..special.len() { tok.special.insert(special[i].clone(), tok.first_special + i.to_u32()) }
+    tok
+}
+
+/// Every byte must be a token, so that every text has tokens.
+priv fn Tokenizer.complete(tok: Tokenizer) fails { MlxError } {
+    for b in 0u32..256 {
+        let one: Vec<u8> = [b.to_u8()]
+        if !tok.rank.contains(one) { fail MlxError { message: "the tokenizer has no token for byte $b" } }
+    }
+}
+
+pub fn Tokenizer.mark(tok: Tokenizer, name: str) -> u32 fails { MlxError } {
+    let .Some(id) = tok.special.lookup(name) else { fail MlxError { message: "the tokenizer has no $name" } }
+    id
+}
+
+/// The bytes of a token. Special and unknown ones have none.
+pub fn Tokenizer.bytes(tok: Tokenizer, id: u32) -> Vec<u8> {
+    if id.to_u64() < tok.vocab.len() { tok.vocab[id.to_u64()].clone() } else { [] }
+}
+
+priv fn rank_of(tok: Tokenizer, bytes: [u8]) -> u32 {
+    let i = tok.rank.index_of_slice(bytes) catch { std.NotFound { .. } => return NO_RANK }
+    tok.rank.values_view()[i]
+}
+
+priv fn set_rank(mut tree: Vec<u32>, leaf: u64, rank: u32) {
+    let i = leaf
+    let r = rank
+    while tree[i] != r {
+        tree[i] = r
+        if i == 1 { break }
+        i /= 2
+        r = std.num.min(tree[2 * i], tree[2 * i + 1])
+    }
+}
+
+/// Merges the neighbours with the lowest ID, the first ones of several, until none merge.
+/// Part i is word[i..next[i]]. Leaf base + i of the tree has the rank of that part joined with the next one, and a node has the lower
+/// one of its two children. So a merge takes O(log n) steps, also in a long word.
+priv fn bpe(tok: Tokenizer, word: [u8], mut out: Vec<u32>) {
+    let n = word.len()
+    let whole = rank_of(tok, word)
+    if whole != NO_RANK {
+        out.push(whole)
+        return
+    }
+    let base: u64 = 1
+    while base < n { base *= 2 }
+    let tree: Vec<u32> = Vec.filled(2 * base, NO_RANK)
+    let prev: Vec<u64> = Vec.filled(n, n)
+    let next: Vec<u64> = Vec.filled(n, n)
+    for i in 0u64..n - 1 {
+        next[i] = i + 1
+        prev[i + 1] = i
+        tree[base + i] = rank_of(tok, word[i..i + 2])
+    }
+    let k = base
+    while k > 1 {
+        k -= 1
+        tree[k] = std.num.min(tree[2 * k], tree[2 * k + 1])
+    }
+    while tree[1] != NO_RANK {
+        let i = 1u64
+        while i < base {
+            i *= 2
+            if tree[i] != tree[1] { i += 1 }
+        }
+        i -= base
+        let gone = next[i]
+        let end = next[gone]
+        next[i] = end
+        if end < n { prev[end] = i }
+        set_rank(mut tree, base + gone, NO_RANK)
+        set_rank(mut tree, base + i, if end < n { rank_of(tok, word[i..next[end]]) } else { NO_RANK })
+        let left = prev[i]
+        if left < n { set_rank(mut tree, base + left, rank_of(tok, word[left..end])) }
+    }
+    let i = 0u64
+    while i < n {
+        out.push(rank_of(tok, word[i..next[i]]))
+        i = next[i]
+    }
+}
+
+/// A text as code points, their classes, and where each one starts in the bytes.
+priv struct Chars { s: Vec<u32>, k: Vec<u32>, at: Vec<u64> }
+
+priv fn Chars.of(b: [u8]) -> Chars {
+    let c = Chars { s: [], k: [], at: [] }
+    let i: u64 = 0
+    while i < b.len() {
+        let len = utf8_len(b[i])
+        let cp = cp_at(b, i, len)
+        c.s.push(cp)
+        c.k.push(class_of(cp))
+        c.at.push(i)
+        i += len
+    }
+    c.at.push(b.len())
+    c
+}
+
+priv fn is_line(cp: u32) -> bool { cp == 13 || cp == 10 }
+/// Letters without case and marks are in both groups.
+priv fn is_head(k: u32) -> bool { k == UPPER || k == CASELESS || k == MARK }
+priv fn is_tail(k: u32) -> bool { k == LOWER || k == CASELESS || k == MARK }
+/// Not white space, a letter, or a number.
+priv fn is_sign(k: u32) -> bool { k == OTHER || k == MARK }
+
+/// The end of [head]*[tail]+ with `lower`, else of [head]+[tail]*, or `from` if there is none. As in a regular expression, the heads
+/// give characters back until the rest fits.
+priv fn word_end(k: [u32], from: u64, lower: bool) -> u64 {
+    let n = k.len()
+    let j = from
+    while j < n && is_head(k[j]) { j += 1 }
+    let end = j
+    while end < n && is_tail(k[end]) { end += 1 }
+    if !lower { return if j > from { end } else { from } }
+    if end > j { return end }
+    while j > from {
+        j -= 1
+        if is_tail(k[j]) { return j + 1 }
+    }
+    from
+}
+
+/// The length of 's 't 'm 'd 're 've 'll at `i`, in small letters or capitals, or 0. The long s counts as an s.
+priv fn contraction(s: [u32], i: u64) -> u64 {
+    let n = s.len()
+    if i + 1 >= n || s[i] != '\'' { return 0 }
+    let a = s[i + 1] | 32
+    if a == 's' || a == 't' || a == 'm' || a == 'd' || s[i + 1] == 0x17F { return 2 }
+    if i + 2 >= n { return 0 }
+    let b = s[i + 2] | 32
+    if (a == 'r' && b == 'e') || (a == 'v' && b == 'e') || (a == 'l' && b == 'l') { 3 } else { 0 }
+}
+
+/// Where the word that starts at `i` ends, by the rules of SPLIT in their order.
+priv fn split_end(s: [u32], k: [u32], i: u64) -> u64 {
+    let n = s.len()
+    let lead = !is_line(s[i]) && (is_sign(k[i]) || k[i] == SPACE)
+    for lower in [true, false] {
+        for from in [i + 1, i] {
+            if from > i && !lead { continue }
+            let end = word_end(k, from, lower)
+            if end > from { return end + contraction(s, end) }
+        }
+    }
+    let j = i
+    if k[i] == NUMBER {
+        while j < n && j < i + 3 && k[j] == NUMBER { j += 1 }
+        return j
+    }
+    if s[i] == ' ' { j += 1 }
+    if j < n && is_sign(k[j]) {
+        while j < n && is_sign(k[j]) { j += 1 }
+        while j < n && (is_line(s[j]) || s[j] == '/') { j += 1 }
+        return j
+    }
+    // White space: up to its last line end, else all but the last one, which goes to the word that follows.
+    while j < n && k[j] == SPACE { j += 1 }
+    let line = j
+    while line > i {
+        if is_line(s[line - 1]) { return line }
+        line -= 1
+    }
+    if j < n && j > i + 1 { j - 1 } else { j }
+}
+
+/// The words of a text, each of which is encoded on its own.
+pub fn split_words(text: str) -> Vec<str> {
+    let b = std.bytes.of_str(text)
+    let c = Chars.of(b)
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < c.s.len() {
+        let end = split_end(c.s, c.k, i)
+        out.push(std.text.from_utf8_lossy(b[c.at[i]..c.at[end]]))
+        i = end
+    }
+    out
+}
+
+/// The tokens of a text. What looks like a special token stays text.
+pub fn Tokenizer.encode(tok: Tokenizer, text: str) -> Vec<u32> {
+    let b = std.bytes.of_str(text)
+    let c = Chars.of(b)
+    let out: Vec<u32> = []
+    let i: u64 = 0
+    while i < c.s.len() {
+        let end = split_end(c.s, c.k, i)
+        bpe(tok, b[c.at[i]..c.at[end]], mut out)
+        i = end
+    }
+    out
+}
+
+/// Joins the bytes of tokens to text. A character can span several tokens, so its first bytes wait for the rest.
+pub struct Joiner { wait: Vec<u8> }
+
+pub fn Joiner.new() -> Joiner { Joiner { wait: [] } }
+
+/// The text that is complete with `bytes`. Bytes that are no UTF-8 become U+FFFD.
+pub fn Joiner.push(mut d: Joiner, bytes: [u8]) -> str {
+    let p = std.mem.take(mut d.wait)
+    for b in bytes { p.push(b) }
+    let out: str = ""
+    let i: u64 = 0
+    while i < p.len() {
+        let len = utf8_len(p[i])
+        let end = std.num.min(i + len, p.len())
+        let good = len > 0
+        for j in i + 1..std.num.max(end, i + 1) { if p[j] < 0x80 || p[j] > 0xBF { good = false } }
+        if good && i + len > p.len() {
+            for j in i..p.len() { d.wait.push(p[j]) }
+            break
+        }
+        if good && (try std.text.from_utf8_slice(p.view_of()[i..end])) is .Ok(t) {
+            out.push(t)
+            i = end
+        } else {
+            out.push("\u{FFFD}")
+            i += 1
+        }
+    }
+    out
+}
+
+/// What still waits at the end, as U+FFFD.
+pub fn Joiner.finish(mut d: Joiner) -> str {
+    let left = std.mem.take(mut d.wait)
+    if left.is_empty() { "" } else { "\u{FFFD}" }
+}

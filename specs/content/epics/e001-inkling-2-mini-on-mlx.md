@@ -10,7 +10,7 @@ related: ["f001", "f002", "f003", "f004", "f005"]
 
 ## Problem
 
-Inkling 2 Mini runs in llama.blood only on NVIDIA GPUs. mlx.blood runs it on a Mac, but so far as an experiment: token IDs in, token IDs out, one prompt at a time, at about 45 tokens per second.
+Inkling 2 Mini runs in llama.blood only on NVIDIA GPUs. mlx.blood runs it on a Mac, one question per call, at about 45 tokens per second.
 
 ## Target
 
@@ -21,16 +21,16 @@ Inkling 2 Mini runs in llama.blood only on NVIDIA GPUs. mlx.blood runs it on a M
 | Feature | Role |
 | --- | --- |
 | F001 | The forward pass. Done, and the base for the rest |
-| F002 | Text in and out, so that the program can be used at all |
-| F003 | Checks that run without the 50 GB reference, so that later changes are safe |
-| F004 | Speed |
+| F002 | Text in and out, so that the program can be used at all. Done |
+| F003 | Checks that run without the 50 GB reference, so that later changes are safe. Done |
+| F004 | Speed. Done |
 | F005 | Contexts beyond 8,192 tokens |
 
 F003 comes before F004, because work on speed changes the code that the checks protect.
 
 ## Not planned yet
 
-Sampling, a server, several agents on one prompt, the drafter, tools, vision, and thinking levels other than off.
+Sampling, a server, several agents on one prompt, the drafter, tools, and vision.
 
 ## Risks
 

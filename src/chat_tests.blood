@@ -1,0 +1,81 @@
+/// The tokenizer and the chat format, without the model. `check` compares the real tokenizer with the reference.
+namespace mlx
+
+test "words split as the rule of the tokenizer says" {
+    let cases: Vec<(str, Vec<str>)> = [
+        ("", []),
+        ("Hello, world!", ["Hello", ",", " world", "!"]),
+        ("parseJSON HTTPServer", ["parse", "JSON", " HTTPServer"]),
+        ("it's WE'VE 'tis '", ["it's", " WE'VE", " '", "tis", " '"]),
+        ("it'\u{17F} don'", ["it'\u{17F}", " don", "'"]),
+        ("1234567 a1", ["123", "456", "7", " a", "1"]),
+        ("a  b   ", ["a", " ", " b", "   "]),
+        ("a \n\n  b", ["a", " \n\n", " ", " b"]),
+        ("x // /\ny", ["x", " //", " /\n", "y"]),
+        ("日本語。漢字", ["日本語", "。漢字"]),
+        ("e\u{301}a", ["e\u{301}a"]),
+    ]
+    for c in cases { assert split_words(c.0) == c.1 }
+}
+
+test "pairs merge by the lowest ID, the first one of equals" {
+    // 256 ab, 257 bc, 258 abc, 259 aa, 260 aaaa
+    let tok = Tokenizer.of(["ab", "bc", "abc", "aa", "aaaa"], ["<|x|>"])
+    assert tok.encode("abc") == [258]
+    assert tok.encode("bcb") == [257, 98]
+    assert tok.encode("abcbc") == [258, 257]
+    assert tok.encode("aaa") == [259, 97]
+    assert tok.encode("aaaaaaa") == [260, 259, 97]
+    assert tok.first_special == 261
+    // The text of a special token is not that token.
+    assert tok.encode("<|x|>") == [60, 124, 120, 124, 62]
+    assert tok.mark("<|x|>")? == 261
+}
+
+test "characters wait for all of their bytes" {
+    let j = Joiner.new()
+    // 🙂 is F0 9F 99 82, ä is C3 A4.
+    assert j.push([0xF0u8]) == ""
+    assert j.push([0x9Fu8, 0x99u8]) == ""
+    assert j.push([0x82u8, 0x41u8, 0xC3u8]) == "🙂A"
+    assert j.push([0xA4u8]) == "ä"
+    assert j.finish() == ""
+    // Bytes that cannot go on are replaced and the text after them stays.
+    assert j.push([0xE2u8, 0x82u8]) == ""
+    assert j.push([0x42u8]) == "\u{FFFD}\u{FFFD}B"
+    assert j.push([0xFFu8, 0x43u8]) == "\u{FFFD}C"
+    assert j.push([0xC3u8]) == ""
+    assert j.finish() == "\u{FFFD}"
+    assert j.finish() == ""
+}
+
+priv fn marks_only() -> Tokenizer {
+    Tokenizer.of([], ["<|message_user|>", "<|message_model|>", "<|message_system|>", "<|content_text|>", "<|content_thinking|>", "<|end_message|>", "<|content_model_end_sampling|>"])
+}
+
+test "a question has the system text, the effort, and the text" {
+    let tok = marks_only()
+    let ids = chat_prompt(tok, "S", "none", "U")?
+    assert ids[0..4] == [258, 259, 83, 261]
+    assert ids[4..6] == [258, 259]
+    assert ids[ids.len() - 6..ids.len()] == [48, 261, 256, 259, 85, 261]
+    assert (try chat_prompt(tok, "", "lots", "U")).is_err()
+}
+
+test "only the text of an answer is the answer" {
+    let tok = marks_only()
+    let a = Answer.new(tok)?
+    let text = ""
+    let aside = ""
+    // A name, thinking with half of a character at its end, and the answer with one character in two tokens.
+    for id in [257u32, 110, 260, 104, 0xC3, 261, 257, 110, 259, 0xC3, 0xA4, 33, 261, 262] {
+        let before = a.part
+        let piece = a.take(tok, id)
+        if before == Part.Text { text.push(piece) }
+        if before == Part.Aside { aside.push(piece) }
+    }
+    assert text == "ä!"
+    // After the end nothing is open, neither the answer nor an aside.
+    assert a.part == Part.Name
+    assert aside == "h\u{FFFD}"
+}

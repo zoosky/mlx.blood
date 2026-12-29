@@ -1,0 +1,183 @@
+/// The chat format of Inkling 2, as the chat_template.jinja of the model writes it, and the command `chat`.
+/// Adapted from ink_chat.blood of llama.blood.
+namespace mlx
+
+/// Positions from here on are not tested, see f005.
+priv const ROOM: u64 = 8192
+/// The most tokens of an answer unless -n is given. The thinking counts too.
+priv const ANSWER: u64 = 2048
+
+/// The numbers that the template has for the names.
+priv fn effort_number(name: str) -> str fails { MlxError } {
+    match name {
+        "none" => "0"
+        "minimal" => "0.1"
+        "low" => "0.2"
+        "medium" => "0.7"
+        "high" => "0.9"
+        "xhigh" | "max" => "0.99"
+        _ => fail MlxError { message: "unknown effort $name, use none, minimal, low, medium, high, xhigh, or max" }
+    }
+}
+
+priv fn message(tok: Tokenizer, role: str, text: str, mut out: Vec<u32>) fails { MlxError } {
+    out.push(tok.mark(role)?)
+    out.push(tok.mark("<|content_text|>")?)
+    for id in tok.encode(text) { out.push(id) }
+    out.push(tok.mark("<|end_message|>")?)
+}
+
+/// The tokens of one question. The model starts its answer on its own.
+pub fn chat_prompt(tok: Tokenizer, system: str, effort: str, text: str) -> Vec<u32> fails { MlxError } {
+    let out: Vec<u32> = []
+    if system != "" { message(tok, "<|message_system|>", system, mut out)? }
+    message(tok, "<|message_system|>", "Thinking effort level: ${effort_number(effort)?}", mut out)?
+    message(tok, "<|message_user|>", text, mut out)?
+    out
+}
+
+/// What the model is writing: the name of a message, which nobody needs, the answer, or anything else, such as its thinking.
+@derive(std.Eq)
+pub enum Part { Name, Text, Aside }
+
+/// Sorts the tokens of an answer into its parts.
+pub struct Answer { pub part: Part, joiner: Joiner, start: u32, text: u32, close: u32, pub stop: u32 }
+
+pub fn Answer.new(tok: Tokenizer) -> Answer fails { MlxError } {
+    Answer { part: Part.Name, joiner: Joiner.new(), start: tok.mark("<|message_model|>")?, text: tok.mark("<|content_text|>")?, close: tok.mark("<|end_message|>")?, stop: tok.mark("<|content_model_end_sampling|>")? }
+}
+
+/// The text that token `id` completes, which belongs to the part before the token.
+pub fn Answer.take(mut a: Answer, tok: Tokenizer, id: u32) -> str {
+    if id < tok.first_special { return a.joiner.push(tok.bytes(id)) }
+    let left = a.joiner.finish()
+    a.part = if id == a.start || id == a.close || id == a.stop { Part.Name } else if id == a.text { Part.Text } else { Part.Aside }
+    left
+}
+
+priv fn show(text: str) needs { std.sys.Stdio } fails { MlxError } {
+    try { std.sys.Stdio.write_out(std.bytes.of_str(text))? } catch { std.sys.IoError { .. } => fail MlxError { message: "cannot write to stdout" } }
+}
+/// For what is not part of the answer. If nobody can read it, the answer still goes on.
+priv fn note(text: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_err_bytes(std.bytes.of_str(text))
+}
+
+/// Dim on a terminal. Every piece ends the color, so that Ctrl-C does not leave it on.
+priv fn aside(text: str, dim: bool) needs { std.sys.Stdio } { note(if dim { "\u{1b}[2m$text\u{1b}[0m" } else { text }) }
+
+priv fn read_stdin() -> str needs { std.sys.Stdio } fails { MlxError } {
+    try {
+        let all = std.bytes.Bytes.new()
+        while std.sys.Stdio.read_in(mut all)? > 0 {}
+        std.text.from_utf8_slice(all.view_of())?
+    } catch {
+        std.sys.IoError { .. } => fail MlxError { message: "cannot read stdin" },
+        std.Malformed { .. } => fail MlxError { message: "stdin is not UTF-8" },
+    }
+}
+
+/// `args` is DIR TEXT, and then the options.
+pub fn chat(args: [str]) needs { Mlx, std.sys.Fs, std.sys.Stdio } fails { MlxError } {
+    let system = ""
+    let effort = "none"
+    let limit: u64 = 0
+    let i: u64 = 2
+    while i < args.len() {
+        if i + 1 == args.len() { fail MlxError { message: "${args[i]} needs a value" } }
+        let value = args[i + 1].clone()
+        match args[i] {
+            "-n" => {
+                limit = number(value)?
+                if limit == 0 { fail MlxError { message: "-n must be at least 1" } }
+            }
+            "--system" => { system = value }
+            "--effort" => { effort = value }
+            _ => fail MlxError { message: "unknown option ${args[i]}, use -n N, --system TEXT, or --effort NAME" }
+        }
+        i += 2
+    }
+    let text = if args[1] == "-" { read_stdin()? } else { args[1].clone() }
+    // Everything that can be wrong with the question comes before the model, which takes seconds to load.
+    let tok = Tokenizer.open(args[0])?
+    let ids = chat_prompt(tok, system, effort, text)?
+    if ids.len() >= ROOM || limit > ROOM - ids.len() { fail MlxError { message: "the question has ${ids.len()} tokens, and with the answer more than $ROOM are not supported" } }
+    if limit == 0 { limit = std.num.min(ANSWER, ROOM - ids.len()) }
+    let dim = std.sys.Stdio.is_tty(2)
+
+    let m = Model.open(Weights.open(args[0])?)?
+    let s = Stream.new()
+    let answer = Answer.new(tok)?
+    let t0 = std.perf.now_ns()
+    let t1 = t0
+    let next = read_prompt(m, mut s, ids)?
+    let made: u64 = 0
+    let said = false
+    let ended = false
+    while made < limit {
+        let id = pick_next(m, mut s, next)?
+        if made == 0 { t1 = std.perf.now_ns() }
+        made += 1
+        let before = answer.part
+        let piece = answer.take(tok, id)
+        if piece != "" {
+            if before == Part.Text { show(piece)? } else if before == Part.Aside { aside(piece, dim) }
+        }
+        if id >= tok.first_special {
+            if before == Part.Aside { note("\n\n") }
+            if before == Part.Text { show("\n")? }
+            if answer.part == Part.Aside { aside("Thinking: ", dim) }
+            if answer.part == Part.Text { said = true }
+        }
+        if id == answer.stop {
+            ended = true
+            break
+        }
+        next = [id]
+    }
+    let t2 = std.perf.now_ns()
+    if !ended {
+        let left = answer.finish()
+        if answer.part == Part.Text { show("$left\n")? } else if answer.part == Part.Aside { note("$left\n\n") }
+    }
+    let speed = if made > 1 { ", then ${tenth((made - 1).to_f64() * 1000.0f64 / ms(t1, t2))} tokens per second" } else { "" }
+    note("[question ${ids.len()} tokens, first token after ${tenth(ms(t0, t1) / 1000.0f64)} s, answer $made tokens$speed]\n")
+    if !ended && !said { fail MlxError { message: "the limit of $limit tokens came before the answer, see -n" } }
+    if !ended { note("[cut off at the limit of $limit tokens, see -n]\n") }
+}
+pub fn Answer.finish(mut a: Answer) -> str { a.joiner.finish() }
+priv fn tenth(x: f64) -> str { "${std.f64.round(x * 10.0f64) / 10.0f64}" }
+
+@derive(std.Json)
+priv struct KnownText { text: str, ids: Vec<u32> }
+@derive(std.Json)
+priv struct KnownChat { system: str, effort: str, text: str, ids: Vec<u32> }
+@derive(std.Json)
+priv struct Known { texts: Vec<KnownText>, chats: Vec<KnownChat> }
+
+/// The tokens of the texts and chats in a file against those of the reference, which are in it too.
+pub fn check_texts(dir: str, path: str) needs { std.sys.Fs, std.sys.Stdio } fails { MlxError } {
+    let raw = try { std.text.from_utf8_slice(std.sys.Fs.read(path)?)? } catch { _ => fail MlxError { message: "cannot read $path" } }
+    let known: Known = try { std.json.decode(raw)? } catch { std.json.Bad { .. } => fail MlxError { message: "$path is not a list of texts and chats" } }
+    if known.texts.is_empty() || known.chats.is_empty() { fail MlxError { message: "$path has no texts or no chats" } }
+    let tok = Tokenizer.open(dir)?
+    for x in known.texts {
+        if tok.encode(x.text) != x.ids { fail MlxError { message: "other tokens than the reference: ${std.json.encode<str>(x.text)}" } }
+        let j = Joiner.new()
+        let back = ""
+        for id in x.ids { back.push(j.push(tok.bytes(id))) }
+        if "$back${j.finish()}" != x.text { fail MlxError { message: "the tokens do not give the text back: ${std.json.encode<str>(x.text)}" } }
+    }
+    for x in known.chats {
+        if chat_prompt(tok, x.system, x.effort, x.text)? != x.ids { fail MlxError { message: "other tokens than the reference in the chat: ${std.json.encode<str>(x.text)}" } }
+    }
+    say("ok     tokens: ${known.texts.len()} texts and ${known.chats.len()} chats as in the reference")?
+}
+
+/// Prints the tokens of every text of a JSON list, a list per line. With `chats`, each text is a question.
+pub fn tokenize(dir: str, path: str, chats: bool) needs { std.sys.Fs, std.sys.Stdio } fails { MlxError } {
+    let raw = try { std.text.from_utf8_slice(std.sys.Fs.read(path)?)? } catch { _ => fail MlxError { message: "cannot read $path" } }
+    let texts: Vec<str> = try { std.json.decode(raw)? } catch { std.json.Bad { .. } => fail MlxError { message: "$path is not a JSON list of texts" } }
+    let tok = Tokenizer.open(dir)?
+    for t in texts { say(list(if chats { chat_prompt(tok, "", "none", t)? } else { tok.encode(t) }))? }
+}

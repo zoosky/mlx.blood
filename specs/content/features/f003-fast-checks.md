@@ -25,11 +25,11 @@ related: ["e001", "0003"]
 The checks in `check/` need Python, torch, `transformers`, about 50 GB of memory, and several minutes, so nobody ran them after every change. Two commands now do most of that work:
 
 ```sh
-blood test                 # 18 tests in a few seconds, without the model
+blood test                 # the unit tests, in a few seconds, without the model
 ./mlx-blood check $M       # the whole model in 22 seconds
 ```
 
-`check` runs the bridge, the decoders, and 6 comparisons with stored results of the reference. It ends with exit code 1 when one is above its limit.
+`check` runs the tokenizer on stored texts, the bridge, the decoders, and 6 comparisons with stored results of the reference. It ends with exit code 1 when one is above its limit.
 
 ## The stored reference
 

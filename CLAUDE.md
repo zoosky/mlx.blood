@@ -16,6 +16,7 @@ Use the words of `specs/content/glossary/terms/`. After work on a feature, recor
 export PATH="$HOME/.blood/bin:$PATH"
 blood check
 blood build mlx.main --release -o mlx-blood
+./mlx-blood chat $M "Question"      # answer on stdout, thinking and times on stderr
 ./mlx-blood bridge                  # needs no model
 blood test                          # needs the GPU, no model
 ./mlx-blood check $M                # the whole model against stored results, 22 seconds; M is the snapshot directory

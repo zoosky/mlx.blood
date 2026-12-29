@@ -2,7 +2,7 @@
 title: "Text in and out"
 uid: 01a2bea9-331d-7223-9350-53c3586f5c90
 alias: "f002"
-state: "proposed"
+state: "done"
 priority: "critical"
 complexity: "medium"
 epic: "e001"
@@ -11,28 +11,48 @@ lead: "A prompt as text, the answer as text while it is made."
 dependencies: ["f001"]
 acceptance:
   - text: "`mlx-blood chat MODEL_DIR \"Name three rivers in India.\"` prints the answer as text, piece by piece."
-    done: false
+    done: true
   - text: "The token IDs of the 5 prompts in `check/ids/` are the same as those of `blood_cpp tokenize --inkling --chats`."
-    done: false
+    done: true
   - text: "Characters that span several tokens print correctly."
-    done: false
+    done: true
   - text: "Generation stops at the end token 200006 or at a limit that the user can set."
-    done: false
-file_refs: ["src/main.blood", "check/ids/"]
+    done: true
+file_refs: ["src/chat.blood", "src/tokenizer.blood", "src/unicode.blood", "src/chat_tests.blood", "check/texts.py", "check/texts.json", "check/unicode.py"]
 related: ["e001"]
 ---
 
 ## Overview
 
-The program takes a JSON list of token IDs and prints one. To use it, a prompt has to be tokenized with `blood_cpp` of llama.blood and the answer decoded elsewhere. This feature adds the tokenizer and the chat format.
+```sh
+./mlx-blood chat $M "Name three rivers in India."
+./mlx-blood chat $M - --system "Answer in French." < question.txt
+```
 
-## What is known
+Options: `-n N` for the most tokens of the answer, `--system TEXT`, and `--effort none|minimal|low|medium|high|xhigh|max`. The answer appears as it is made. Each call loads the model, which takes about 5 seconds, and asks one question. The most likely token is always taken.
 
-- llama.blood has both in Blood: `src/ink_text.blood`, `src/ink_unicode.blood`, and `src/ink_chat.blood`, under the MIT license.
-- The chat format with thinking off is `<|message_system|><|content_text|>Thinking effort level: 0<|end_message|>`, then `<|message_user|><|content_text|>TEXT<|end_message|>`.
-- With thinking off the model can still open a `<|content_thinking|>` part first. It did so on all 5 test prompts, here and in Ollama.
+## Decisions
 
-## Open questions
+- **Copied, not a dependency.** `tokenizer.blood` and the chat format are adapted from llama.blood (MIT, see `THIRD_PARTY.md`), without its GGUF part. As a package it would bring its Metal bridge along.
+- **The answer goes to stdout, everything else to stderr.** The thinking is marked and dim there, followed by the times. So `2>/dev/null` or a pipe gives only the answer.
+- **Effort `none` is the default.** The template of the model has 0.9. Even with `none` the model thought first in every test so far.
+- **The limit counts the thinking**, and is 2,048 tokens unless `-n` is given. If it comes before the answer, the program ends with exit code 1. If it cuts the answer off, a note says so.
+- **Question and answer have at most 8,192 tokens together**, because nothing beyond is tested, see F005. A longer question is an error.
+- **Marks in a question stay text.** `<|end_message|>` in a question does not end it.
 
-- Copy the files, or depend on llama.blood as a package? A dependency would bring its package `bcpp` and its Metal bridge along.
-- Is the thinking part shown, hidden, or marked?
+## The classes of characters
+
+The split into words needs to know what a letter is. llama.blood has tables of Unicode 15.1. The `tokenizers` library, which is the reference, knows 4,302 more letters, 80 more numbers, and 51 more marks, and it takes `'ſ` for `'s`. So `check/unicode.py` asks that library about every character and writes `src/unicode.blood`. No common text is affected.
+
+## Results
+
+- The tokens of the 5 prompts equal those in `check/ids/`, which `blood_cpp tokenize --inkling --chats` made, and those of the chat template in `transformers`.
+- The tokens of 263,712 random texts (`check/fuzz_tokens.py` with the seeds 0, 1, and 2), with every assigned character outside the large blocks among them, and of 894 source files and documents (11.5 million tokens, compared once with a script that is not kept) equal those of `tokenizers` 0.23.3. No difference was found.
+- `./mlx-blood check` compares 46 texts and 14 chats of `check/texts.json` with the reference each time. `blood test` covers the split, the merges, characters that span tokens, and the parts of an answer.
+- An answer with Japanese, Hindi, Arabic, a family emoji of 7 code points, and 𓀀 printed correctly. It reached a pipe in 52 pieces over 1.3 seconds.
+- A question of 7,702 tokens was answered sensibly, with the first token after 8.1 seconds. This long, the logits are not compared with a reference.
+
+## Left for later
+
+- Sampling. The model's own settings are temperature 1, here it is greedy.
+- A conversation with more than one question, tools, and images.

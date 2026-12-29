@@ -2,7 +2,7 @@
 
 Runs Inkling 2 Mini on Apple Silicon. The model is written in [Blood](https://github.com/anomalyco/blood) as array operations, and [MLX](https://github.com/ml-explore/mlx) runs them on the GPU through its C API.
 
-It is an early version: greedy text for one prompt at a time, with token IDs in and out. It has no tokenizer, chat, server, or sampling.
+It is an early version: it answers one question per call, always with the most likely token. It has no conversations, server, or sampling.
 
 ## Build
 
@@ -23,10 +23,19 @@ blood test            # needs the GPU, but no model
 `M` is the snapshot directory of `thinkingmachines/Inkling-2-Mini` in the Hugging Face cache.
 
 ```sh
-./mlx-blood generate $M check/ids/p0.json 32
+./mlx-blood chat $M "Name three rivers in India."
+./mlx-blood chat $M - --system "Answer in French." < question.txt
 ```
 
-This prints the time and the new token IDs. `blood_cpp tokenize` of llama.blood makes the IDs of a prompt. All commands are listed at the top of `src/main.blood`.
+The answer goes to stdout as it is made. The model thinks first, and that goes to stderr with the times, so `2>/dev/null` hides it.
+
+| Option | Meaning |
+| --- | --- |
+| `-n N` | The most tokens, thinking included. 2,048 if not given |
+| `--system TEXT` | Instructions that come before the question |
+| `--effort NAME` | How much the model thinks: `none` (the default), `minimal`, `low`, `medium`, `high`, `xhigh`, or `max` |
+
+Question and answer have at most 8,192 tokens together. All commands are listed at the top of `src/main.blood`.
 
 ## Source
 
@@ -40,6 +49,9 @@ This prints the time and the new token IDs. `blood_cpp tokenize` of llama.blood 
 | `src/attn.blood` | Attention and the convolutions, with Metal functions between the products |
 | `src/experts.blood` | The mixture of experts, with Metal functions between the packed products |
 | `src/mix.blood` | The depth mix, the norms, and the blend with a message, as Metal functions |
+| `src/chat.blood` | The chat format and the command `chat` |
+| `src/tokenizer.blood` | Text to tokens and back |
+| `src/unicode.blood` | The classes of characters, written by `check/unicode.py` |
 | `src/check.blood` | The check of the whole model |
 | `src/decode.blood` | A decoder of the expert weights on the CPU, to check MLX |
 | `check/` | Comparisons with other implementations, see its README |

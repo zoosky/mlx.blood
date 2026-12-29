@@ -1,6 +1,6 @@
 # Checks
 
-For every day there is `./mlx-blood check $M`, which needs only `reference.bin` from here. The scripts below made that file, and they help to find the place of a mistake.
+For every day there is `./mlx-blood check $M`, which needs only `reference.bin` and `texts.json` from here. The scripts below made those files, and they help to find the place of a mistake.
 
 These scripts compare `mlx-blood` with the `transformers` implementation, with Ollama, and with the quantizer of `fouroversix`. The results are in `specs/content/features/f001-forward-pass.md`.
 
@@ -53,6 +53,16 @@ $PY w/forced.py; $PY w/pairs.py
 ```sh
 $PY w/ref_noise.py $M w/ids1294.json n1294 notrace
 $PY ../check/pack.py . ../check/reference.bin
+```
+
+## The stored tokens
+
+`texts.py` makes `texts.json` with the tokenizer and the chat template of the model in `transformers`. `unicode.py` makes the table of characters for the tokenizer. Both run in the directory of the repository and need little memory:
+
+```sh
+work/ref/bin/python check/texts.py $M check/texts.json
+work/ref/bin/python check/unicode.py src/unicode.blood
+work/ref/bin/python check/fuzz_tokens.py $M 0 work    # random texts, 10 seconds. Other seeds make other texts
 ```
 
 ## GPU time

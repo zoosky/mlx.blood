@@ -122,8 +122,9 @@ priv fn run(m: Model, texts: [Text], plain: bool, single: bool) -> Found needs {
     found
 }
 
-pub fn check_model(dir: str, path: str) needs { Mlx, std.sys.Fs, std.sys.Stdio } fails { MlxError } {
-    let texts = read_texts(path)?
+pub fn check_model(dir: str, from: str) needs { Mlx, std.sys.Fs, std.sys.Stdio } fails { MlxError } {
+    let texts = read_texts("$from/reference.bin")?
+    check_texts(dir, "$from/texts.json")?
     bridge()?
     decode(dir)?
     let m = Model.open(Weights.open(dir)?)?
