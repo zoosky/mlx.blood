@@ -16,7 +16,7 @@ acceptance:
     done: true
   - text: "The checks of F003 pass."
     done: false
-file_refs: ["src/model.blood", "src/mlx_shim.c", "src/quant.blood", "src/quant_tests.blood"]
+file_refs: ["src/model.blood", "src/mlx_shim.c", "src/quant.blood", "src/quant_tests.blood", "src/mix.blood", "src/mix_tests.blood"]
 related: ["e001"]
 ---
 
@@ -28,8 +28,9 @@ The first version made 9 to 11 tokens per second, against 42 to 69 in Ollama on 
 | --- | --- | --- |
 | First version | 8.8 to 10.1 | 2026-12-28 |
 | 1. Quantization of the expert inputs as one Metal function | 14.1 to 14.7 | 2026-12-28 |
+| 2. Mix, norm, and blend as Metal functions | 20.5 to 21.4 | 2026-12-29 |
 
-Both rows are 3 runs each, in turn, with 59 tokens after a prompt of 19 (`./mlx-blood generate M check/ids/p0.json 60`).
+Every row is 3 runs, each in turn with the build before, with 59 tokens after a prompt of 19 (`./mlx-blood generate M check/ids/p0.json 60`).
 
 ## Where the time went
 
@@ -63,10 +64,31 @@ The old form was dozens of array operations. It multiplied and added in another 
 
 The last line is worse and the others are better. The prompts part where Ollama's first choice leads by 0.14 to 0.65 in log probability, and the program differs from itself in 6 of 160 first choices, before and after. So the number of equal prompts depends on chance here. That the new order is the better one rests on the CUDA code, not on this count.
 
+## Step 2: the mix of finished blocks
+
+`src/mix.blood` has four Metal functions: the depth mix of any number of blocks, the RMS norm with its weight, the pair of norms that goes into a controller, and the blend with a message. A mix of 4 blocks was about 50 operations and is now 1. The blend of the looped visits was not in the measurement above, but it has the same form, so it changed too. An input that q, k, and v share is also computed once instead of three times.
+
+In the runs in turn, step 1 made 14.4 to 15.3 tokens per second and step 2 20.5 to 21.4. The effect of the single functions was not measured.
+
+| Check | Step 2 | Step 1 |
+| --- | --- | --- |
+| `blood test`, against the array operations, 8 seeds | Off by less than 2e-6 of the largest value | |
+| `plain` on the 5 sequences: mean KL to the reference | 0.0015 | 0.0010 |
+| `plain`: same first choice as the reference | 158 of 160 | 160 of 160 |
+| Quantized: mean KL to the reference | 0.0054 | 0.0052 |
+| Quantized: same first choice | 156 of 160 | 157 of 160 |
+| Quantized, token by token against one step: mean KL | 0.0108 | 0.0065 |
+| Quantized, token by token against one step: same first choice | 154 of 160 | 154 of 160 |
+| 1,294 tokens in `plain`: mean KL to the reference | 0.38 | 0.46 |
+| 1,294 tokens in `plain`: same first choice | 1,140 | 1,118 |
+| The 5 prompts against Ollama, 32 tokens | 2 are the same | 1 is the same |
+
+The short sequences are slightly worse and the long one is better. A trace of 19 tokens shows how such differences begin. The two builds are nearly equal until one token of visit 1 gets another expert, at a close choice of the 8th. The build before had such a swap too, at another token.
+
 ## Next
 
-1. The depth mix as one Metal function, or with the built-in RMS norm of MLX.
-2. The small operations of attention. MLX has compiled graphs and a built-in attention, but the sink and the position bias may not fit the latter.
+1. The small operations of attention. MLX has compiled graphs and a built-in attention, but the sink and the position bias may not fit the latter.
+2. `rounded` is two operations each time, and a visit has many. It could be one.
 3. Dense matrices in bfloat16 instead of float32. Not measured: the attempt also converted the weights every time.
 4. Keys and values are copied into a new array for every token and every visit.
 

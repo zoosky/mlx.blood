@@ -1,0 +1,111 @@
+/// The mix of finished blocks, the RMS norm, and the blend with a message, as Metal functions. As array operations they are about 50
+/// steps for the GPU, each over a single row. mix_tests.blood has that form and compares the two. The sums follow `depth_mix` in
+/// state.cu of llama.blood.
+namespace mlx
+
+/// A group of 288 threads has a row of 2,304 numbers, 8 for each thread. `total` adds up over the group.
+priv const TOTAL: str = r#"
+template <int V> inline void total(thread float *v, threadgroup float (*sh)[V], uint group, uint groups) {
+    for (int j = 0; j < V; j++) sh[group][j] = simd_sum(v[j]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int j = 0; j < V; j++) {
+        v[j] = 0;
+        for (uint g = 0; g < groups; g++) v[j] += sh[g][j];
+    }
+}
+"#
+
+/// `from` has the N blocks, and `query` the query.
+priv const MIX: str = r#"
+    threadgroup float sh[72][2 * N];
+    uint col = thread_position_in_grid.x * 8;
+    size_t at = size_t(thread_position_in_grid.y) * 2304 + col;
+    float x[N][8], v[2 * N];
+    for (int i = 0; i < N; i++) {
+        v[i] = v[N + i] = 0;
+        for (int k = 0; k < 8; k++) {
+            x[i][k] = from[i][at + k];
+            v[i] = fma(x[i][k], x[i][k], v[i]);
+            v[N + i] = fma(query[col + k] * (1.0f / 48.0f), x[i][k], v[N + i]);
+        }
+    }
+    total<2 * N>(v, sh, simdgroup_index_in_threadgroup, simdgroups_per_threadgroup);
+    float inv[N], l[N], top = -INFINITY, sum = 0;
+    for (int i = 0; i < N; i++) {
+        inv[i] = metal::precise::rsqrt(fma(v[i], 1.0f / 2304.0f, 1e-6f));
+        l[i] = v[N + i] * inv[i];
+        top = max(top, l[i]);
+    }
+    for (int i = 0; i < N; i++) {
+        l[i] = metal::precise::exp(l[i] - top);
+        sum += l[i];
+        l[i] *= inv[i];
+    }
+    for (int k = 0; k < 8; k++) {
+        float t = 0;
+        for (int i = 0; i < N; i++) t = fma(l[i], x[i][k], t);
+        out[at + k] = t / sum;
+    }
+"#
+
+priv const NORM: str = r#"
+    threadgroup float sh[72][1];
+    uint col = thread_position_in_grid.x * 8;
+    size_t at = size_t(thread_position_in_grid.y) * 2304 + col;
+    float v[1] = {0};
+    for (int k = 0; k < 8; k++) v[0] = fma(in0[at + k], in0[at + k], v[0]);
+    total<1>(v, sh, simdgroup_index_in_threadgroup, simdgroups_per_threadgroup);
+    float inv = metal::precise::rsqrt(fma(v[0], 1.0f / 2304.0f, 1e-6f));
+    for (int k = 0; k < 8; k++) out[at + k] = in0[at + k] * inv * in1[col + k];
+"#
+
+/// Both rows normalized, one after the other.
+priv const PAIR: str = r#"
+    threadgroup float sh[72][2];
+    uint col = thread_position_in_grid.x * 8;
+    size_t row = thread_position_in_grid.y, at = row * 2304 + col;
+    float v[2] = {0, 0};
+    for (int k = 0; k < 8; k++) {
+        v[0] = fma(in0[at + k], in0[at + k], v[0]);
+        v[1] = fma(in1[at + k], in1[at + k], v[1]);
+    }
+    total<2>(v, sh, simdgroup_index_in_threadgroup, simdgroups_per_threadgroup);
+    for (int i = 0; i < 2; i++) v[i] = metal::precise::rsqrt(fma(v[i], 1.0f / 2304.0f, 1e-6f));
+    for (int k = 0; k < 8; k++) {
+        out[row * 4608 + col + k] = in0[at + k] * v[0];
+        out[row * 4608 + 2304 + col + k] = in1[at + k] * v[1];
+    }
+"#
+
+/// in0 is the input, in1 the message, in2 and in3 are the forget and gain values, and in4 is the norm.
+priv const BLEND: str = r#"
+    threadgroup float sh[72][1];
+    uint col = thread_position_in_grid.x * 8;
+    size_t at = size_t(thread_position_in_grid.y) * 2304 + col;
+    float x[8], v[1] = {0};
+    for (int k = 0; k < 8; k++) {
+        x[k] = (1.0f - metal::precise::tanh(in2[at + k])) * in0[at + k] + metal::precise::tanh(in3[at + k]) * in1[at + k];
+        v[0] = fma(x[k], x[k], v[0]);
+    }
+    total<1>(v, sh, simdgroup_index_in_threadgroup, simdgroups_per_threadgroup);
+    float inv = metal::precise::rsqrt(fma(v[0], 1.0f / 2304.0f, 1e-6f));
+    for (int k = 0; k < 8; k++) out[at + k] = x[k] * inv * in4[col + k];
+"#
+
+/// Depth attention over up to 7 blocks [t, 2304]: each divided by its RMS, and weighted by a softmax over their products with the query.
+pub fn mix(blocks: [Arr], query: Arr, t: i32) -> Arr needs { Mlx } {
+    let n = blocks.len()
+    let list = "in0"
+    for i in 1u64..n { list = "$list, in$i" }
+    let inputs: Vec<Arr> = [b for b in blocks]
+    inputs.push(query)
+    kernel("mix$n", "constant constexpr int N = $n;$TOTAL", "const device float *from[N] = {$list}, *query = in$n;$MIX", inputs, [t, 2304], [288, t, 288])
+}
+/// Every row divided by its root mean square, times `weight`.
+pub fn rms_norm(x: Arr, weight: Arr, t: i32) -> Arr needs { Mlx } { kernel("rms_norm", TOTAL, NORM, [x, weight], [t, 2304], [288, t, 288]) }
+/// The rows of a and b divided by their root mean squares, side by side.
+pub fn rms_pair(a: Arr, b: Arr, t: i32) -> Arr needs { Mlx } { kernel("rms_pair", TOTAL, PAIR, [a, b], [t, 4608], [288, t, 288]) }
+/// (1 - tanh(forget)) * x + tanh(gain) * message, as `rms_norm` returns it.
+pub fn gated(x: Arr, message: Arr, forget: Arr, gain: Arr, weight: Arr, t: i32) -> Arr needs { Mlx } {
+    kernel("gated", TOTAL, BLEND, [x, message, forget, gain, weight], [t, 2304], [288, t, 288])
+}

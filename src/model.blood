@@ -200,25 +200,11 @@ pub fn Stream.new() -> Stream needs { Mlx } {
     Stream { pos: 0, plain: false, mem, tracing: false, trace: [] }
 }
 
-/// Every row divided by its root mean square.
-priv fn unit(x: Arr) -> Arr needs { Mlx } { x.mul(x.square().sum_last().scale(1.0f32 / 2304.0f32).add(num(1e-6f32)).rsqrt()) }
-
-/// Depth attention: the blocks, each divided by its RMS, weighted by a softmax over their products with the query.
-priv fn mix(blocks: [Arr], query: Arr) -> Arr needs { Mlx } {
-    let normed: Vec<Arr> = [unit(b) for b in blocks]
-    let scores: Vec<Arr> = [b.mul(query).sum_last().scale(1.0f32 / 48.0f32) for b in normed]
-    let p = concat(scores, -1).softmax_last()
-    let out = zeros([1], F32)
-    for i in 0u64..blocks.len() { out = out.add(normed[i].mul(p.slice([0, i.to_i32(), 2_000_000, i.to_i32() + 1]))) }
-    out
-}
-
-/// (1 - tanh(forget)) * input + tanh(gain) * message, normalized.
-priv fn blend(dest: Arr, bank: [Arr], c: Control, norm: Arr) -> Arr needs { Mlx } {
-    let msg = mix(bank, c.query)
-    let hid = concat([unit(dest).rounded(), unit(msg).rounded()], -1).matmul(c.down).rounded()
-    let keep = num(1.0f32).sub(hid.matmul(c.forget).tanh())
-    unit(keep.mul(dest).add(hid.matmul(c.gain).tanh().mul(msg))).mul(norm).rounded()
+/// The input of a looped visit: `dest`, with a message from the pass before blended in by a controller, normalized.
+priv fn blend(dest: Arr, bank: [Arr], c: Control, norm: Arr, t: i32) -> Arr needs { Mlx } {
+    let msg = mix(bank, c.query, t)
+    let hid = rms_pair(dest, msg, t).rounded().matmul(c.down).rounded()
+    gated(dest, msg, hid.matmul(c.forget), hid.matmul(c.gain), norm, t).rounded()
 }
 
 /// The sum over this position and the 3 before it. `x` is [T, W], `old` has the 3 rows before it, and `taps` is [W, 4], or
@@ -340,13 +326,13 @@ pub fn Model.alone(m: Model, v: u64, xin: [Arr], min: Arr, t: i32, plain: bool) 
 pub fn Model.step(m: Model, mut s: Stream, ids: [u32], all: bool) -> Arr needs { Mlx } fails { MlxError } {
     let t = ids.len().to_i32()
     let mark = mlx_mark()
-    let base = unit(m.embed.take(Arr.of_u32(ids, [t]), 0).to(F32)).mul(m.embed_norm).rounded()
+    let base = rms_norm(m.embed.take(Arr.of_u32(ids, [t]), 0).to(F32), m.embed_norm, t).rounded()
     // The finished blocks of 6 layers, and at the end the running one. The first is the embedding.
     let stack: Vec<Arr> = [base]
     // Blocks 2 and 3 of the pass before, and the input mix of layer 6, where every pass starts.
     let bank: Vec<Arr> = []
     let start = base
-    let first_in = unit(base).mul(m.layers[0].norms[0]).rounded()
+    let first_in = rms_norm(base, m.layers[0].norms[0], t).rounded()
     let xin: Vec<Arr> = [first_in, first_in, first_in]
     let hidden = base
     s.trace.clear()
@@ -364,8 +350,8 @@ pub fn Model.step(m: Model, mut s: Stream, ids: [u32], all: bool) -> Arr needs {
         let aout = ca.0.add(wo).scale(FIFTH).rounded()
         let run = if first { aout } else { (stack.pop() ?? base).add(aout) }
         stack.push(run)
-        let y = mix(stack, l.mlp_query)
-        let min = if looped { blend(y, bank, l.ctrl[3], l.mlp_norm) } else { unit(y).mul(l.mlp_norm).rounded() }
+        let y = mix(stack, l.mlp_query, t)
+        let min = if looped { blend(y, bank, l.ctrl[3], l.mlp_norm, t) } else { rms_norm(y, l.mlp_norm, t).rounded() }
         let sums = experts(l, min, t, s.plain)
         let cm = convolve(sums, mem.hm, l.mlp_taps, false, t, D)
         mem.hm = cm.1
@@ -377,7 +363,7 @@ pub fn Model.step(m: Model, mut s: Stream, ids: [u32], all: bool) -> Arr needs {
         s.note(v, "min", min)
         s.note(v, "mout", sums)
         if v + 1 == VISITS {
-            hidden = unit(mix(stack, m.out_query)).mul(m.norm).rounded()
+            hidden = rms_norm(mix(stack, m.out_query, t), m.norm, t).rounded()
             break
         }
         // The inputs of the next visit.
@@ -390,13 +376,14 @@ pub fn Model.step(m: Model, mut s: Stream, ids: [u32], all: bool) -> Arr needs {
             stack = [stack[0], stack[1]]
             dest.push(start)
         } else {
-            for q in nl.queries { dest.push(mix(stack, q)) }
+            for q in nl.queries { dest.push(mix(stack, q, t)) }
             if next == 6 { start = dest[0] }
         }
         xin.clear()
         for i in 0u64..3 {
             let own = if nl.full { i } else { 0u64 }
-            xin.push(if v + 1 >= 18 && v + 1 < 42 { blend(dest[own], bank, nl.ctrl[i], nl.norms[own]) } else { unit(dest[own]).mul(nl.norms[own]).rounded() })
+            let x = if v + 1 >= 18 && v + 1 < 42 { blend(dest[own], bank, nl.ctrl[i], nl.norms[own], t) } else if i > own { xin[0] } else { rms_norm(dest[own], nl.norms[own], t).rounded() }
+            xin.push(x)
         }
         let live = s.held()
         for a in stack { live.push(a) }

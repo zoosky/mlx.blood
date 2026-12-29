@@ -62,9 +62,9 @@ priv const MXFP8: str = r#"
 /// The numbers that the codes of x stand for, in the given shape. x is read as `rows` rows of `cols` numbers, and `top` has the largest
 /// size of each. The scale of the row, top / 1536, is left out.
 pub fn quant_nvfp4(x: Arr, top: Arr, rows: i32, cols: i32, shape: [i32]) -> Arr needs { Mlx } {
-    kernel("quant_nvfp4", E4M3, NVFP4, [x.reshape([rows, cols]), top.reshape([rows])], shape, [cols / 16, rows])
+    kernel("quant_nvfp4", E4M3, NVFP4, [x.reshape([rows, cols]), top.reshape([rows])], shape, [cols / 16, rows, 64])
 }
 /// The same for MXFP8, where nothing is left out.
 pub fn quant_mxfp8(x: Arr, rows: i32, cols: i32, shape: [i32]) -> Arr needs { Mlx } {
-    kernel("quant_mxfp8", E4M3, MXFP8, [x.reshape([rows, cols])], shape, [cols / 32, rows])
+    kernel("quant_mxfp8", E4M3, MXFP8, [x.reshape([rows, cols])], shape, [cols / 32, rows, 64])
 }

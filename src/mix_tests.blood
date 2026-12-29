@@ -1,0 +1,66 @@
+/// The Metal functions of mix.blood against the same formulas written as array operations. Needs a GPU, and no model.
+namespace mlx
+
+/// Every row divided by its root mean square.
+priv fn ops_unit(x: Arr) -> Arr needs { Mlx } { x.mul(x.square().sum_last().scale(1.0f32 / 2304.0f32).add(num(1e-6f32)).rsqrt()) }
+
+/// Depth attention: the blocks, each divided by its RMS, weighted by a softmax over their products with the query.
+priv fn ops_mix(blocks: [Arr], query: Arr) -> Arr needs { Mlx } {
+    let normed: Vec<Arr> = [ops_unit(b) for b in blocks]
+    let scores: Vec<Arr> = [b.mul(query).sum_last().scale(1.0f32 / 48.0f32) for b in normed]
+    let p = concat(scores, -1).softmax_last()
+    let out = zeros([1], F32)
+    for i in 0u64..blocks.len() { out = out.add(normed[i].mul(p.slice([0, i.to_i32(), 2_000_000, i.to_i32() + 1]))) }
+    out
+}
+
+/// Rows of different sizes, and one of zeros.
+priv fn rows(seed: u64, t: i32, width: i32) -> Arr needs { Mlx } {
+    let state = seed * 7919 + 17
+    let v: Vec<f32> = []
+    for i in 0u64..(t * width).to_u64() {
+        state = (state * 1103515245 + 12345) % 2147483648
+        let size = std.f32.exp2(((i / width.to_u64() * 3 + seed) % 9).to_f32() - 4.0f32)
+        v.push(if i / width.to_u64() == 2 { 0.0f32 } else { ((state / 65536 % 2001).to_f32() - 1000.0f32) / 1000.0f32 * size })
+    }
+    Arr.of_f32(v, [t, width])
+}
+/// The largest difference, as a part of the largest number in b.
+priv fn off(a: Arr, b: Arr, n: u64) -> f32 needs { Mlx } fails { MlxError } {
+    let x = a.floats(n)?
+    let y = b.floats(n)?
+    let most = 0.0f32
+    let size = 0.0f32
+    for i in 0u64..n {
+        // Written so that a NaN counts as wrong.
+        if !((x[i] - y[i]).abs() <= most) { most = (x[i] - y[i]).abs() }
+        size = std.num.max(size, y[i].abs())
+    }
+    most / size
+}
+
+test "a mix of 1 to 5 blocks equals the array operations" (seed: u64) {
+    provide { Mlx } {
+        mlx_open()?
+        let blocks: Vec<Arr> = []
+        let query = rows(seed + 50, 1, 2304).reshape([2304])
+        for i in 0u64..5 {
+            blocks.push(rows(seed + 10 * i, 5, 2304))
+            assert off(mix(blocks, query, 5), ops_mix(blocks, query), 11520)? < 2e-6f32
+        }
+    }
+}
+test "the norms and the blend equal the array operations" (seed: u64) {
+    provide { Mlx } {
+        mlx_open()?
+        let x = rows(seed, 5, 2304)
+        let y = rows(seed + 1, 5, 2304)
+        let f = rows(seed + 2, 5, 2304).scale(0.2f32)
+        let g = rows(seed + 3, 5, 2304).scale(0.2f32)
+        let w = rows(seed + 4, 1, 2304).reshape([2304])
+        assert off(rms_norm(x, w, 5), ops_unit(x).mul(w), 11520)? < 2e-6f32
+        assert off(rms_pair(x, y, 5), concat([ops_unit(x), ops_unit(y)], -1), 23040)? < 2e-6f32
+        let want = ops_unit(num(1.0f32).sub(f.tanh()).mul(x).add(g.tanh().mul(y))).mul(w)
+        assert off(gated(x, y, f, g, w, 5), want, 11520)? < 2e-6f32
+    }
+}
