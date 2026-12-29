@@ -16,7 +16,7 @@ acceptance:
     done: true
   - text: "The checks of F003 pass."
     done: false
-file_refs: ["src/model.blood", "src/mlx_shim.c", "src/quant.blood", "src/quant_tests.blood", "src/mix.blood", "src/mix_tests.blood", "src/attn.blood", "src/attn_tests.blood", "src/experts.blood", "src/experts_tests.blood"]
+file_refs: ["src/model.blood", "src/mlx_shim.c", "src/quant.blood", "src/quant_tests.blood", "src/mix.blood", "src/mix_tests.blood", "src/attn.blood", "src/attn_tests.blood", "src/experts.blood", "src/experts_tests.blood", "check/gpu_time.m", "check/gpu_time.py"]
 related: ["e001"]
 ---
 
@@ -31,6 +31,7 @@ The first version made 9 to 11 tokens per second, against 42 to 69 in Ollama on 
 | 2. Mix, norm, and blend as Metal functions | 20.5 to 21.4 | 2026-12-29 |
 | 3. Attention and convolutions as Metal functions | 28.0 | 2026-12-29 |
 | 4. The rest of the experts as Metal functions | 30.0 to 30.5 | 2026-12-29 |
+| 5. Large matrices by rows and in bfloat16 | 42.0 to 44.0 | 2026-12-29 |
 
 Every row is 3 runs, each in turn with the build before, with 59 tokens after a prompt of 19 (`./mlx-blood generate M check/ids/p0.json 60`).
 
@@ -137,11 +138,43 @@ The long text gave 0.46, 0.38, 0.42, and 0.50 in the 4 steps, and the reference 
 
 A token now takes 32 ms: 2 ms to build the graph and 30 ms to evaluate it. The large products took about 11 ms in the measurement of the first version, without the last projection of attention.
 
+## Step 5: the layout and the type of the large matrices
+
+`check/gpu_time.m` records how long the GPU works on every batch and every function. For a token of step 4, which took 32.9 ms, it said:
+
+- The GPU was busy for 29.8 ms, so it did not wait for the CPU. Larger batches (`MLX_MAX_OPS_PER_BUFFER`, `MLX_MAX_MB_PER_BUFFER`) made it slower.
+- The matrix that step 3 had put together took 8.6 ms, the most of all. It was stored by columns, for which MLX has a slower function.
+- The output head took 2.4 ms, and the search for the largest size of a row 1.8 ms.
+
+So the large matrices of attention and the head are now bfloat16, as in the file, and by rows. MLX adds up in f32 and rounds the result, which the model does at these places anyway. The logits need f32, so the head has a Metal function of its own. The search for the largest size uses more threads.
+
+| | Step 5 | Step 4 |
+| --- | --- | --- |
+| Tokens per second, in turns | 42.0 to 44.0 | 29.9 to 30.2 |
+| GPU busy per token | 19.4 ms | 29.8 ms |
+| Peak memory | 19.1 GB | 22.1 GB |
+| Attention of every visit alone, without rounding, against the reference | Equal to 5 decimals in all 48 | The same |
+| `plain` on the 5 sequences: mean KL to the reference, same first choice | 0.0011, 160 of 160 | 0.0011, 160 of 160 |
+| Quantized: mean KL to the reference, same first choice | 0.0068, 155 of 160 | 0.0068, 155 of 160 |
+| Quantized, token by token against one step: same first choice | 153 of 160 | 151 of 160 |
+| 1,294 tokens in `plain`: mean KL to the reference, same first choice | 0.50, 1,126 | 0.50, 1,125 |
+| The 5 prompts against Ollama, 32 tokens | 1 is the same | 1 is the same |
+
 ## Next
 
-1. Find out what fills the other part of the 30 ms: the GPU itself, waits between dependent operations, or the CPU that sends them. A GPU trace can tell.
-2. Dense matrices in bfloat16 instead of float32, which halves what the GPU has to read for them. Not measured: the attempt also converted the weights every time.
-3. Keys and values are copied into a new array for every token and every visit.
+GPU time of a token now, with every function in a batch of its own:
+
+| Part | Time |
+| --- | --- |
+| Large products of attention | 5.1 ms |
+| Packed products of the experts | about 4.3 ms |
+| Controllers of the looped visits: 3 small products each, and the blend | about 4 ms |
+| Output head | 1.3 ms |
+| The rest, more than 2,000 short operations | about 8 ms |
+
+1. The controllers. 96 of them run per token, 4 in each looped visit, one by one. The 3 of q, k, and v could run as one.
+2. Conversions between f32 and bfloat16, about 1 ms, which go away when the Metal functions write bfloat16.
+3. Keys and values are copied into a new array for every token and every visit. That grows with the length of the text, and these measurements have less than 80 tokens.
 
 ## Also open
 

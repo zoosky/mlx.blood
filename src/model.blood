@@ -65,6 +65,19 @@ priv fn Weights.dense(w: Weights, name: str) -> Arr needs { Mlx, std.sys.Fs } fa
     mlx_release(mark)
     a
 }
+/// The same as bfloat16, which the file has. MLX reads such a view by rows of the file, which is its fast way.
+priv fn Weights.half(w: Weights, names: [str]) -> Arr needs { Mlx, std.sys.Fs } fails { MlxError } {
+    let mark = mlx_mark()
+    let raw: Vec<Arr> = []
+    for name in names { raw.push(w.load(name)?) }
+    let whole = if raw.len() == 1 { raw[0].to(BF16) } else { concat(raw, 0).to(BF16) }
+    eval([whole])?
+    let a = whole.permute([1, 0]).keep()
+    eval([a])?
+    for r in raw { r.free() }
+    mlx_release(mark)
+    a
+}
 priv fn part(a: Arr, i: i32) -> Arr needs { Mlx } fails { MlxError } {
     let mark = mlx_mark()
     let x = a.slice([i, 0, i + 1, D]).reshape([D]).keep()
@@ -119,21 +132,15 @@ priv fn Model.layer(w: Weights, l: u64, cross: Arr, cross_kv: Arr) -> Layer need
         mlx_release(mark)
         taps.push(t2)
     }
-    let mark = mlx_mark()
-    let parts: Vec<Arr> = []
-    for s in ["wq_du", "wr_du", "gate_attn", "attn_sink_proj"] { parts.push(w.dense("$n.attn.$s.weight")?) }
-    let own = concat(parts, 1).keep()
-    eval([own])?
-    for p in parts { p.free() }
-    mlx_release(mark)
+    let own = w.half(["$n.attn.wq_du.weight", "$n.attn.wr_du.weight", "$n.attn.gate_attn.weight", "$n.attn.attn_sink_proj.weight"])?
     Layer {
         full, norms, queries, ctrl,
         attn: Attn {
             full,
             own,
-            k: w.dense("$n.attn.wk_dv.weight")?,
-            v: w.dense("$n.attn.wv_dv.weight")?,
-            wo: w.dense("$n.attn.wo_ud.weight")?,
+            k: w.half(["$n.attn.wk_dv.weight"])?,
+            v: w.half(["$n.attn.wv_dv.weight"])?,
+            wo: w.half(["$n.attn.wo_ud.weight"])?,
             k_taps: taps[0],
             v_taps: taps[1],
             k_dyn: if full { w.dense("$n.attn.k_sconv.weight_proj")? } else { none },
@@ -166,7 +173,7 @@ pub fn Model.open(w: Weights) -> Model needs { Mlx, std.sys.Fs } fails { MlxErro
         embed_norm: w.rows("model.llm.embed_norm.weight")?,
         norm: w.rows("model.llm.norm.weight")?,
         out_query: w.rows("model.llm.attn_res.output_query")?,
-        head: w.dense("model.llm.unembed.weight")?,
+        head: w.load("model.llm.unembed.weight")?,
         layers,
     }
 }
@@ -202,9 +209,22 @@ pub fn Model.alone(m: Model, v: u64, xin: [Arr], min: Arr, t: i32, plain: bool) 
     let l = m.layers.get_view(visit_layer(v)) ?? fail MlxError { message: "no layer for visit $v" }
     let fresh = Stream.new()
     let mem = fresh.mem[v]
-    let wo = attention(l.attn, xin, mut mem, 0, t).matmul(l.attn.wo).rounded()
+    let wo = attention(l.attn, xin, mut mem, 0, t).project(l.attn.wo)
     for a in fresh.held() { a.free() }
     (wo, experts(l.moe, min, t, plain))
+}
+
+/// 30 tanh(x * W / 30) in f32, from the weights as the file has them: bfloat16, a row for every token. One SIMD group has a token.
+priv const LOGIT: str = r#"
+    uint token = thread_position_in_grid.y % tokens, row = thread_position_in_grid.y / tokens, col = thread_position_in_grid.x * 72;
+    const device auto *w = in1 + size_t(token) * 2304 + col;
+    const device float *x = in0 + size_t(row) * 2304 + col;
+    float4 sum = 0;
+    for (uint k = 0; k < 72; k += 4) sum = fma(float4(w[k], w[k + 1], w[k + 2], w[k + 3]), float4(x[k], x[k + 1], x[k + 2], x[k + 3]), sum);
+    out[size_t(row) * tokens + token] = 30.0f * metal::precise::tanh(simd_sum(sum.x + sum.y + sum.z + sum.w) * (1.0f / 30.0f));
+"#
+priv fn logits(x: Arr, head: Arr, t: i32) -> Arr needs { Mlx } {
+    kernel("logits", "constant constexpr uint tokens = $VOCAB;\n", LOGIT, [x, head], [t, VOCAB], [32, t * VOCAB, 32])
 }
 
 /// Runs the tokens as one step and returns the logits of the last one, or of all of them.
@@ -229,7 +249,7 @@ pub fn Model.step(m: Model, mut s: Stream, ids: [u32], all: bool) -> Arr needs {
         s.note(v, "k", xin[1])
         s.note(v, "v", xin[2])
         let mem = s.mem[v]
-        let wo = attention(l.attn, xin, mut mem, s.pos, t).matmul(l.attn.wo)
+        let wo = attention(l.attn, xin, mut mem, s.pos, t).project(l.attn.wo)
         let ca = convolve(wo, mem.ha, l.attn.taps, t)
         mem.ha = ca.1
         let aout = ca.0
@@ -243,7 +263,7 @@ pub fn Model.step(m: Model, mut s: Stream, ids: [u32], all: bool) -> Arr needs {
         s.mem[v] = mem
         let _old = stack.pop() ?? base
         stack.push(run.add(cm.0).rounded())
-        s.note(v, "wo", wo.rounded())
+        s.note(v, "wo", wo)
         s.note(v, "aout", aout)
         s.note(v, "min", min)
         s.note(v, "mout", sums)
@@ -282,7 +302,7 @@ pub fn Model.step(m: Model, mut s: Stream, ids: [u32], all: bool) -> Arr needs {
     s.note(48, "hidden", hidden)
     s.pos += ids.len()
     let from = if all { hidden } else { hidden.slice([t - 1, 0, t, D]) }
-    from.matmul(m.head).slice([0, 0, if all { t } else { 1 }, VOCAB]).scale(1.0f32 / 30.0f32).tanh().scale(30.0f32)
+    logits(from, m.head, if all { t } else { 1 })
 }
 
 /// Computes a step with its caches, and keeps the caches for the next one.

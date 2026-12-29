@@ -1,11 +1,11 @@
 /// Attention, and the short convolutions. The large products are those of MLX, and what stands between them are Metal functions, which
 /// follow attn.cu and state.cu of llama.blood. attn_tests.blood has the same formulas as array operations.
 ///
-/// A function rounds what it reads from a product, so the products are stored as they come. T is the number of tokens of a step, and n
+/// The products with `own`, `k`, `v`, and `wo` are in bfloat16, and a function rounds what it reads from other products. T is the number of tokens of a step, and n
 /// that of the keys. Query head 3h + j uses key head h, and queries are in the order [h, token, j].
 namespace mlx
 
-/// Weights are transposed, so that a product is x * W.
+/// Weights are transposed, so that a product is x * W. `own`, `k`, `v`, and `wo` are bfloat16, and the others f32.
 @derive(Copy)
 pub struct Attn {
     pub full: bool
@@ -31,9 +31,9 @@ pub struct Memory { pub k: Arr, pub v: Arr, pub hk: Arr, pub hv: Arr, pub ha: Ar
 
 pub fn Memory.new() -> Memory needs { Mlx } {
     let e = zeros([0, 8, 128], F32)
-    let kv = zeros([3, 1024], F32)
+    let kv = zeros([3, 1024], BF16)
     let x = zeros([3, 2304], F32)
-    Memory { k: e.keep(), v: e.keep(), hk: kv.keep(), hv: kv.keep(), ha: x.keep(), hm: x.keep() }
+    Memory { k: e.keep(), v: e.keep(), hk: kv.keep(), hv: kv.keep(), ha: zeros([3, 2304], BF16).keep(), hm: x.keep() }
 }
 
 /// in0 has the 3 rows before the step and those of the step, and in1 the taps.
@@ -146,7 +146,7 @@ pub fn reach(full: bool, all: Arr, scale: Arr, at: Arr, t: i32) -> Arr needs { M
 
 /// Keys or values [T, 8, 128] from the inputs `x`, and the rows for the next step.
 priv fn Attn.keys(a: Attn, value: bool, x: Arr, old: Arr, t: i32) -> (Arr, Arr) needs { Mlx } {
-    let all = concat([old, x.matmul(if value { a.v } else { a.k })], 0)
+    let all = concat([old, x.project(if value { a.v } else { a.k })], 0)
     let inputs: Vec<Arr> = [all, if value { a.v_taps } else { a.k_taps }]
     if a.full { inputs.push(x.matmul(if value { a.v_dyn } else { a.k_dyn })) }
     let head = "${full_as(a.full)}#define VALUE ${if value { 1u64 } else { 0u64 }}\n"
@@ -155,7 +155,7 @@ priv fn Attn.keys(a: Attn, value: bool, x: Arr, old: Arr, t: i32) -> (Arr, Arr) 
 
 /// The output of the heads [T, 3072] for the inputs of q, k, and v.
 pub fn attention(a: Attn, xin: [Arr], mut m: Memory, pos: u64, t: i32) -> Arr needs { Mlx } {
-    let all = xin[0].matmul(a.own)
+    let all = xin[0].project(a.own)
     let at = Arr.of_u32([pos.to_u32()], [1])
     let q = queries(a.full, all, a.q_scale, at, t)
     let bias = reach(a.full, all, a.r_scale, at, t).matmul(a.rel)

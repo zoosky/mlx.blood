@@ -43,3 +43,13 @@ for n in 0 1 2 3 4; do
 done
 $PY w/forced.py; $PY w/pairs.py
 ```
+
+## GPU time
+
+`gpu_time.m` records the GPU times of every Metal command buffer and the functions in it. It needs no Xcode. The first run shows how long the GPU is busy per token. The second one puts every function into a buffer of its own, which is slower but gives a time for each. Dependent functions do not overlap there, so their sum is a little larger.
+
+```sh
+clang -dynamiclib -O2 -fobjc-arc -o gpu_time.dylib ../check/gpu_time.m -framework Metal -framework Foundation -framework QuartzCore
+GPU_OUT=a.tsv DYLD_INSERT_LIBRARIES=$PWD/gpu_time.dylib $P generate $M w/p0.json 40; python3 ../check/gpu_time.py a.tsv
+GPU_OUT=b.tsv MLX_MAX_OPS_PER_BUFFER=0 DYLD_INSERT_LIBRARIES=$PWD/gpu_time.dylib $P generate $M w/p0.json 24; python3 ../check/gpu_time.py b.tsv x
+```

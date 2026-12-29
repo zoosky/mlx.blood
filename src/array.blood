@@ -28,6 +28,7 @@ pub extern service Mlx {
     priv fn mp_astype(a: u64, dtype: u32) -> u64 = "mp_astype";
     priv fn mp_precise(on: bool) = "mp_precise";
     priv fn mp_rounded(a: u64) -> u64 = "mp_rounded";
+    priv fn mp_project(x: u64, w: u64) -> u64 = "mp_project";
     priv fn mp_view(a: u64, dtype: u32) -> u64 = "mp_view";
     priv fn mp_from_fp8(a: u64, dtype: u32) -> u64 = "mp_from_fp8";
     priv fn mp_concat(v: [u64], axis: i32) -> u64 = "mp_concat";
@@ -149,7 +150,9 @@ pub fn pick(c: Arr, yes: Arr, no: Arr) -> Arr needs { Mlx } { Arr { h: Mlx.mp_wh
 pub fn Arr.to(a: Arr, dtype: u32) -> Arr needs { Mlx } { Arr { h: Mlx.mp_astype(a.h, dtype) } }
 /// Rounded to a bfloat16, but still stored as f32.
 pub fn Arr.rounded(a: Arr) -> Arr needs { Mlx } { Arr { h: Mlx.mp_rounded(a.h) } }
-/// Makes `rounded` do nothing, to tell the effect of the rounding from an error.
+/// The product of two arrays of bfloat16 numbers, rounded to a bfloat16 and stored as one. MLX adds up in f32.
+pub fn Arr.project(x: Arr, w: Arr) -> Arr needs { Mlx } { Arr { h: Mlx.mp_project(x.h, w.h) } }
+/// Makes `rounded` and the rounding of `project` do nothing, to tell the effect of the rounding from an error.
 pub fn mlx_precise(on: bool) needs { Mlx } { Mlx.mp_precise(on) }
 /// The same bits as another type.
 pub fn Arr.view(a: Arr, dtype: u32) -> Arr needs { Mlx } { Arr { h: Mlx.mp_view(a.h, dtype) } }

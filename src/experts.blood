@@ -58,15 +58,19 @@ priv const GATHER: str = r#"
     out[size_t(row) * 2304 + col] = rounded(sum);
 "#
 priv const LARGEST: str = r#"
-    uint row = thread_position_in_grid.y, cols = in0_shape[1];
+    threadgroup float sh[32];
+    uint row = thread_position_in_grid.y, cols = in0_shape[1], i = thread_position_in_grid.x;
     float m = 0;
-    for (uint i = thread_position_in_grid.x; i < cols; i += 32) m = max(m, fabs(in0[size_t(row) * cols + i]));
-    m = simd_max(m);
-    if (thread_position_in_grid.x == 0) out[row] = m;
+    for (uint k = 0; k < 8; k++) m = max(m, fabs(in0[size_t(row) * cols + 8 * i + k]));
+    sh[simdgroup_index_in_threadgroup] = simd_max(m);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (i > 0) return;
+    for (uint g = 1; g < simdgroups_per_threadgroup; g++) sh[0] = max(sh[0], sh[g]);
+    out[row] = sh[0];
 "#
 
-/// The largest size in every row.
-pub fn largest(x: Arr, rows: i32, cols: i32) -> Arr needs { Mlx } { kernel("largest", "", LARGEST, [x.reshape([rows, cols])], [rows], [32, rows, 32]) }
+/// The largest size in every row, whose length is a multiple of 8.
+pub fn largest(x: Arr, rows: i32, cols: i32) -> Arr needs { Mlx } { kernel("largest", "", LARGEST, [x.reshape([rows, cols])], [rows], [cols / 8, rows, cols / 8]) }
 
 /// For every row of logits the numbers of its 8 experts, and then their weights: [t, 16].
 pub fn route(z: Arr, shift: Arr, t: i32) -> Arr needs { Mlx } { kernel("route", "", ROUTE, [z, shift], [t, 16], [128, t, 128]) }

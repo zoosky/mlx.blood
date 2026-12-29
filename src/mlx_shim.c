@@ -219,6 +219,18 @@ uint64_t mp_kernel(const uint8_t *name, size_t name_len, const uint8_t *header, 
     return put(rc, r);
 }
 
+// x * w rounded to bfloat16, for x and w that are bfloat16 numbers. MLX adds up in f32. With mp_precise the product stays f32.
+uint64_t mp_project(uint64_t x, uint64_t w) {
+    mlx_array a = mlx_array_new(), b = mlx_array_new(), r = mlx_array_new();
+    mlx_dtype type = precise ? MLX_FLOAT32 : MLX_BFLOAT16;
+    int rc = mlx_astype(&a, at(x), type, gpu);
+    if (!rc) rc = mlx_astype(&b, at(w), type, gpu);
+    if (!rc) rc = mlx_matmul(&r, a, b, gpu);
+    mlx_array_free(a);
+    mlx_array_free(b);
+    return put(rc, r);
+}
+
 // To bfloat16 and back in one step, unless mp_precise has turned that off.
 uint64_t mp_rounded(uint64_t a) {
     if (precise) RET(mlx_array_set(&r, at(a)));

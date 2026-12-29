@@ -6,7 +6,7 @@ It is an early version: greedy text for one prompt at a time, with token IDs in 
 
 ## Build
 
-Needs a Mac with Apple Silicon, Blood 0.0.26, and Homebrew. The model takes about 22 GB of memory.
+Needs a Mac with Apple Silicon, Blood 0.0.26, and Homebrew. The model takes about 19 GB of memory.
 
 ```sh
 brew install mlx-c
@@ -51,7 +51,7 @@ Run `cd specs && accent serve` and open <https://127.0.0.1:4431>. `accent valida
 
 - Compared with the `transformers` implementation, the logits differ no more than that implementation differs from itself when its input is disturbed slightly. This was measured without the quantization of the expert inputs, which `transformers` does not have.
 - With that quantization, which is the default here, 1 of 5 prompts gives the same 32 tokens as Ollama. The others part at close choices, where rounding decides.
-- About 30 tokens per second on an M3 Ultra, against 42 to 69 in Ollama.
+- About 43 tokens per second on an M3 Ultra, against 42 to 69 in Ollama.
 - Positions from 8,192 on are not tested.
 
 ---
