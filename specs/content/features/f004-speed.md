@@ -33,6 +33,7 @@ The first version made 9 to 11 tokens per second, against 42 to 69 in Ollama on 
 | 4. The rest of the experts as Metal functions | 30.0 to 30.5 | 2026-12-29 |
 | 5. Large matrices by rows and in bfloat16 | 42.0 to 44.0 | 2026-12-29 |
 | 6. Controllers in one batch | 43.7 to 45.5 | 2026-12-29 |
+| 7. Prompts: tokens with the same expert share its matrix | Unchanged, but a prompt is read 3 times as fast | 2026-12-29 |
 
 Every row is 3 runs, each in turn with the build before, with 59 tokens after a prompt of 19 (`./mlx-blood generate M check/ids/p0.json 60`).
 
@@ -176,22 +177,53 @@ The gain is small: 43.7 to 45.5 tokens per second against 40.7 to 44.5 for step 
 | 1,294 tokens in `plain`: mean KL to the reference, same first choice | 0.50, 1,127 | 0.50, 1,126 |
 | The 5 prompts against Ollama, 32 tokens | 2 are the same | 1 is the same |
 
+## Step 7: reading a prompt
+
+Until step 6 a prompt was read at about 300 tokens per second at every length. In a step of 256 tokens the GPU was busy for 824 ms, and about 720 ms of that were the packed products of the experts. Each of the 2,048 choices read its matrix on its own, 5.4 GB for one product of all choices. That is close to what the memory can deliver, so faster arithmetic would not have helped.
+
+Now a step of 64 tokens or more sorts its choices by expert. MLX then reads a matrix once for up to 16 rows (`sorted_indices` of `mlx_gather_qmm`). Shorter steps have too few choices per expert for that way of MLX and run as before, so the speed after the prompt does not change.
+
+| Prompt | Step 6 | Step 7 | Tokens per second in the prompt |
+| --- | --- | --- | --- |
+| 300 tokens | 1.0 s | 0.32 s | 930 |
+| 1,294 tokens | 4.3 s | 1.3 s | 1,010 |
+| 5,000 tokens, a repeated text | 16.5 s | 5.0 s | 1,000 |
+
+A step also has up to 512 tokens instead of 256. For the prompt of 5,000 tokens:
+
+| Tokens per step | Time | Peak memory |
+| --- | --- | --- |
+| 256 | 5.8 s | 22.0 GB |
+| 512 | 5.1 s | 22.9 GB |
+| 1,024 | 4.6 s | 24.8 GB |
+| 2,048 | 4.5 s | 27.9 GB |
+
+Most checks below run short steps for part of the text or all of it. The rows with 300 and 1,294 tokens are those that test the new order.
+
+| Check | Step 7 | Step 6 |
+| --- | --- | --- |
+| `blood test`, 8 seeds: products in the new order against the old one | Off by less than 2e-6 of the largest value | |
+| Experts of every visit alone, 300 tokens, without rounding: the worst of 14,400 rows, against the old order | Off by 9e-7 | |
+| The same, quantized | Off by 0.0019, and 9 rows by more than 0.001 | |
+| `plain` on the 5 sequences: mean KL to the reference, same first choice | 0.0012, 160 of 160 | 0.0012, 160 of 160 |
+| Quantized: mean KL to the reference, same first choice | 0.0075, 156 of 160 | 0.0075, 156 of 160 |
+| Quantized, token by token against one step: same first choice | 152 of 160 | 152 of 160 |
+| 1,294 tokens in `plain`: mean KL to the reference, same first choice | 0.41, 1,116 | 0.50, 1,127 |
+| 1,294 tokens quantized, new order against old: mean KL, same first choice | 0.0021, 1,278 | |
+| The 5 prompts against Ollama, 32 tokens | 2 are the same | 2 are the same |
+
+On the long text the reference with a slightly disturbed embedding is at 0.45 and 1,128. The new order adds the same numbers in another sequence, and the last bits differ. Close choices of an expert or a scale can then fall the other way.
+
+`visits` without `precise` had failed since step 5, because it read the bfloat16 output of attention as f32. It works again.
+
 ## Longer texts
 
-One run each with step 6, and 39 tokens after the prompt. The prompt of 5,000 tokens is a repeated text.
-
-| Prompt | Reading it | Tokens per second after it |
-| --- | --- | --- |
-| 300 tokens | 1.1 s | 42.2 |
-| 1,294 tokens | 4.3 s | 35.9 |
-| 5,000 tokens | 16.4 s | 31.9 |
-
-Reading a prompt takes about 3.3 ms per token at every length, or about 300 tokens per second. For a long prompt that is most of the wait. No step so far has looked at it.
+One run each with step 7, and 39 tokens after the prompt: 41.2 tokens per second after 300 tokens, 35.1 after 1,294, and 32.0 after 5,000.
 
 ## Next
 
-1. Reading the prompt. Record the GPU time of a step with 256 tokens. The packed products of the experts are the first suspect, because each token picks its own 8 experts. Try larger steps too.
-2. Attention over long texts. After 5,000 tokens the products of queries and keys take about 5 ms per token, and the keys and values are copied for every token.
+1. Attention over long texts. After 5,000 tokens the products of queries and keys take about 5 ms per token, and the keys and values are copied for every token.
+2. The rest of a prompt. The last step can have fewer than 64 tokens, and then each of them takes about 3.3 ms as before.
 3. Conversions between f32 and bfloat16, below 1 ms.
 
 ## Also open

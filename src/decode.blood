@@ -56,7 +56,7 @@ pub fn check_decode(w: Weights, layer: u64, part: str, expert: u64) -> str needs
     let got = dequantize(a, s, fp8).floats(rows * cols)?
     // The product through the packed form, which is what the model runs, for one input with small whole numbers.
     let x: Vec<f32> = [((i * 7 + 3) % 17).to_f32() - 8.0f32 for i in 0u64..cols]
-    let one = gather_qmm(Arr.of_f32(x, [1, 1, cols.to_i32()]), a.reshape([1, rows.to_i32(), (code_row / 4).to_i32()]), s.reshape([1, rows.to_i32(), (cols / group).to_i32()]), Arr.of_u32([0], [1]), fp8)
+    let one = gather_qmm(Arr.of_f32(x, [1, 1, cols.to_i32()]), a.reshape([1, rows.to_i32(), (code_row / 4).to_i32()]), s.reshape([1, rows.to_i32(), (cols / group).to_i32()]), Arr.of_u32([0], [1]), fp8, false)
     let y = one.floats(rows)?
     let wrong: u64 = 0
     let top = 0.0f32

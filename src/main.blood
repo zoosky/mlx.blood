@@ -72,7 +72,7 @@ priv fn save(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { MlxError } 
 }
 
 /// The most tokens of one step. A step is one lazy graph, so all of its intermediate results can be alive at the same time.
-const CHUNK: u64 = 256
+const CHUNK: u64 = 512
 
 /// Runs a step and frees what the step made, except the caches and the logits, which the caller frees.
 priv fn advance(m: Model, mut s: Stream, ids: [u32], all: bool, out: str) -> Arr needs { Mlx, std.sys.Fs } fails { MlxError } {
@@ -129,7 +129,7 @@ priv fn visits(dir: str, at: str, t: u64, plain: bool, precise: bool) needs { Ml
             x.push(Arr.of_bytes(raw, [t.to_i32(), 2304], F32))
         }
         let out = m.alone(v, x[0..3], x[3], t.to_i32(), plain)?
-        save("$at/$v.wo1.f32", out.0.bytes(t * 2304, 4)?)?
+        save("$at/$v.wo1.f32", out.0.to(F32).bytes(t * 2304, 4)?)?
         save("$at/$v.mout1.f32", out.1.bytes(t * 2304, 4)?)?
         mlx_release(mark)
     }

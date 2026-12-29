@@ -168,10 +168,11 @@ uint64_t mp_dequantize(uint64_t w, uint64_t scales, bool fp8, uint32_t dtype) {
     const mlx_array none = {0};
     RET(mlx_dequantize(&r, at(w), at(scales), none, none_int, none_int, mode(fp8), none, (mlx_optional_dtype){(mlx_dtype)dtype, true}, gpu));
 }
-// x * W^T, where the matrix of each product is picked by index from the first axis of w.
-uint64_t mp_gather_qmm(uint64_t x, uint64_t w, uint64_t scales, uint64_t index, bool fp8) {
+// x * W^T, where the matrix of each product is picked by index from the first axis of w. With sorted, the index must go up. MLX
+// does not check that, and wrong numbers come out if it does not.
+uint64_t mp_gather_qmm(uint64_t x, uint64_t w, uint64_t scales, uint64_t index, bool fp8, bool sorted) {
     const mlx_array none = {0};
-    RET(mlx_gather_qmm(&r, at(x), at(w), at(scales), none, none, at(index), true, none_int, none_int, mode(fp8), none, false, gpu));
+    RET(mlx_gather_qmm(&r, at(x), at(w), at(scales), none, none, at(index), true, none_int, none_int, mode(fp8), none, sorted, gpu));
 }
 
 // A Metal function that the caller brings as text: the body in source, and what stands before it in header. Its inputs are in0, in1,

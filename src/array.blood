@@ -33,7 +33,7 @@ pub extern service Mlx {
     priv fn mp_from_fp8(a: u64, dtype: u32) -> u64 = "mp_from_fp8";
     priv fn mp_concat(v: [u64], axis: i32) -> u64 = "mp_concat";
     priv fn mp_dequantize(w: u64, scales: u64, fp8: bool, dtype: u32) -> u64 = "mp_dequantize";
-    priv fn mp_gather_qmm(x: u64, w: u64, scales: u64, index: u64, fp8: bool) -> u64 = "mp_gather_qmm";
+    priv fn mp_gather_qmm(x: u64, w: u64, scales: u64, index: u64, fp8: bool, sorted: bool) -> u64 = "mp_gather_qmm";
     priv fn mp_kernel(name: [u8], header: [u8], source: [u8], inputs: [u64], shape: [i32], grid: [i32]) -> u64 = "mp_kernel";
     priv fn mp_eval(v: [u64]) -> i32 = "mp_eval";
     priv fn mp_read(a: u64, mut dst: [u8]) -> i32 = "mp_read";
@@ -125,6 +125,7 @@ pub fn Arr.lt(a: Arr, b: Arr) -> Arr needs { Mlx } { bin(7, a, b) }
 pub fn Arr.le(a: Arr, b: Arr) -> Arr needs { Mlx } { bin(8, a, b) }
 pub fn Arr.both(a: Arr, b: Arr) -> Arr needs { Mlx } { bin(10, a, b) }
 pub fn Arr.bits(a: Arr, b: Arr) -> Arr needs { Mlx } { bin(11, a, b) }
+pub fn Arr.shr(a: Arr, b: Arr) -> Arr needs { Mlx } { bin(14, a, b) }
 pub fn Arr.scale(a: Arr, x: f32) -> Arr needs { Mlx } { a.mul(num(x)) }
 
 priv fn ax(op: u32, a: Arr, axis: i32, keep: bool) -> Arr needs { Mlx } { Arr { h: Mlx.mp_axis(op, a.h, axis, keep) } }
@@ -164,8 +165,8 @@ pub fn concat(v: [Arr], axis: i32) -> Arr needs { Mlx } {
 
 /// A matrix in a block-scaled format as numbers, without a scale per tensor.
 pub fn dequantize(w: Arr, scales: Arr, fp8: bool) -> Arr needs { Mlx } { Arr { h: Mlx.mp_dequantize(w.h, scales.h, fp8, F32) } }
-/// x * W^T with the matrix W = w[index].
-pub fn gather_qmm(x: Arr, w: Arr, scales: Arr, index: Arr, fp8: bool) -> Arr needs { Mlx } { Arr { h: Mlx.mp_gather_qmm(x.h, w.h, scales.h, index.h, fp8) } }
+/// x * W^T with the matrix W = w[index]. `sorted` promises that the index goes up, and then rows with the same matrix can share it.
+pub fn gather_qmm(x: Arr, w: Arr, scales: Arr, index: Arr, fp8: bool, sorted: bool) -> Arr needs { Mlx } { Arr { h: Mlx.mp_gather_qmm(x.h, w.h, scales.h, index.h, fp8, sorted) } }
 
 /// Runs a Metal function on a grid of [columns, rows, columns of a thread group at most]. `source` is its body, with the inputs in0, in1, and so on, and the output out, which
 /// gets the given shape as f32. `header` stands before it. The text is read only the first time that a name is used,

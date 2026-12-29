@@ -67,3 +67,35 @@ test "the activation and the sum equal the array operations" (seed: u64) {
         assert gap(largest(x, 5, 2304), x.abs().max_last().reshape([5]), 5)? == 0.0f32
     }
 }
+
+test "products in the order of the experts equal those in the order of the tokens" (seed: u64) {
+    provide { Mlx } {
+        mlx_open()?
+        // 128 matrices of [32, 64], and 64 tokens. All bytes are finite numbers in both formats.
+        let t = SHARED
+        let state = seed * 7919 + 17
+        for fp8 in [false, true] {
+            let wide: u64 = if fp8 { 64 } else { 32 }
+            let codes: Vec<u8> = []
+            for _i in 0u64..128 * 32 * wide {
+                state = (state * 1103515245 + 12345) % 2147483648
+                codes.push((state / 65536 % 256).to_u8() & (if fp8 { 0xB7u8 } else { 0xFFu8 }))
+            }
+            let sizes: Vec<u8> = []
+            for _i in 0u64..128 * 32 * (if fp8 { 2u64 } else { 4u64 }) {
+                state = (state * 1103515245 + 12345) % 2147483648
+                sizes.push((if fp8 { 120 + state / 65536 % 8 } else { 40 + state / 65536 % 32 }).to_u8())
+            }
+            let none = num(0.0f32)
+            let e = Expert { code: Arr.of_bytes(codes, [128, 32, wide.to_i32() / 4], U32), scale: Arr.of_bytes(sizes, [128, 32, if fp8 { 2 } else { 4 }], U8), amax: none, den: none }
+            let id = route(noise(seed, [t, 128], 4.0f32), noise(seed + 1, [128], 0.3f32), t).slice([0, 0, t, 8]).to(U32)
+            let o = Order.of(id, t)
+            let x = noise(seed + 2, [t, 64], 3.0f32)
+            let y = noise(seed + 3, [8 * t, 64], 3.0f32)
+            let a = o.product(e, fp8, x.reshape([t, 1, 64]), false)
+            assert gap(a, gather_qmm(x.reshape([t, 1, 1, 64]), e.code, e.scale, id, fp8, false).reshape([8 * t, 1, 32]), 8 * t * 32)? < 2e-6f32
+            let b = o.product(e, fp8, y.reshape([8 * t, 1, 64]), true)
+            assert gap(b, gather_qmm(y.reshape([t, 8, 1, 64]), e.code, e.scale, id, fp8, false).reshape([8 * t, 1, 32]), 8 * t * 32)? < 2e-6f32
+        }
+    }
+}

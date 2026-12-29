@@ -89,14 +89,42 @@ pub fn Expert.gather(e: Expert, fp8: bool, down: Arr, chosen: Arr, top: Arr, t: 
     kernel("gather_$fp8", size_as(fp8), GATHER, e.with(fp8, down, chosen, top), [t, 2304], [2304, t, 64])
 }
 
+/// The 8t choices of a step in the order of their experts. A product for each choice reads its matrix again, 5 GB for 256 tokens, and in
+/// this order MLX reads it once for up to 16 rows.
+@derive(Copy)
+pub struct Order { order: Arr, back: Arr, id: Arr }
+
+/// MLX has the other way only from 4 choices per expert on, which are 64 tokens.
+pub const SHARED: i32 = 64
+
+pub fn Order.of(id: Arr, t: i32) -> Order needs { Mlx } {
+    let flat = id.reshape([8 * t])
+    let order = flat.argsort_last()
+    Order { order, back: order.argsort_last(), id: flat.take(order, 0) }
+}
+/// x * W^T for each choice: [8t, 1, rows of W]. x has a row for each token, or with `each` a row for each choice.
+pub fn Order.product(o: Order, e: Expert, fp8: bool, x: Arr, each: bool) -> Arr needs { Mlx } {
+    let from = if each { o.order } else { o.order.shr(whole(3.0f32)) }
+    gather_qmm(x.take(from, 0), e.code, e.scale, o.id, fp8, true).take(o.back, 0)
+}
+
 pub fn experts(l: Experts, x: Arr, t: i32, plain: bool) -> Arr needs { Mlx } {
     let chosen = route(x.matmul(l.router), l.shift, t)
     let id = chosen.slice([0, 0, t, 8]).to(U32)
     // The scale of a row, which its codes leave out. 1536 undoes the division in SIZE.
     let top = if plain { num(1536.0f32).broadcast([t]) } else { largest(x, t, 2304) }
     let qx = if plain { x.reshape([t, 1, 1, 2304]) } else if l.fp8 { quant_mxfp8(x, t, 2304, [t, 1, 1, 2304]) } else { quant_nvfp4(x, top, t, 2304, [t, 1, 1, 2304]) }
-    let y = l.up.activate(l.fp8, gather_qmm(qx, l.up.code, l.up.scale, id, l.fp8), chosen, top, t)
+    let shared: Option<Order> = if t >= SHARED { .Some(Order.of(id, t)) } else { .None }
+    let up = match shared {
+        .Some(o) => o.product(l.up, l.fp8, qx.reshape([t, 1, 2304]), false)
+        .None => gather_qmm(qx, l.up.code, l.up.scale, id, l.fp8, false)
+    }
+    let y = l.up.activate(l.fp8, up, chosen, top, t)
     let most = if plain { num(1536.0f32).broadcast([8 * t]) } else { largest(y, 8 * t, 1152) }
     let qy = if plain { y.reshape([t, 8, 1, 1152]) } else if l.fp8 { quant_mxfp8(y, 8 * t, 1152, [t, 8, 1, 1152]) } else { quant_nvfp4(y, most, 8 * t, 1152, [t, 8, 1, 1152]) }
-    l.down.gather(l.fp8, gather_qmm(qy, l.down.code, l.down.scale, id, l.fp8), chosen, most, t)
+    let down = match shared {
+        .Some(o) => o.product(l.down, l.fp8, qy.reshape([8 * t, 1, 1152]), true)
+        .None => gather_qmm(qy, l.down.code, l.down.scale, id, l.fp8, false)
+    }
+    l.down.gather(l.fp8, down, chosen, most, t)
 }
