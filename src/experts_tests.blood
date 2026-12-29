@@ -65,6 +65,12 @@ test "the activation and the sum equal the array operations" (seed: u64) {
         mlx_precise(false)
         let x = noise(seed + 6, [5, 2304], 3.0f32)
         assert gap(largest(x, 5, 2304), x.abs().max_last().reshape([5]), 5)? == 0.0f32
+        // The largest number in every column in turn.
+        for cols in [1152i32, 2304] {
+            let one = arange(0, cols, I32).reshape([cols, 1])
+            let there = pick(one.le(arange(0, cols, I32)).both(arange(0, cols, I32).le(one)), num(-2.0f32), num(1.0f32))
+            for y in largest(there, cols, cols).floats(cols.to_u64())? { assert y == 2.0f32 }
+        }
     }
 }
 

@@ -18,9 +18,12 @@ blood check
 blood build mlx.main --release -o mlx-blood
 ./mlx-blood bridge                  # needs no model
 blood test                          # needs the GPU, no model
+./mlx-blood check $M                # the whole model against stored results, 22 seconds; M is the snapshot directory
 cd specs && accent validate         # after changes to the specs
 cd specs && accent serve            # https://127.0.0.1:4431
 cd specs && accent new --path content/features feature "Title"   # also bug, epic, decision, glossary; see accent new --help
 ```
+
+Run `blood test` and `check` after every change to the code. Each finds mistakes that the other does not, see `features/f003-fast-checks.md`.
 
 `blood guide language|packages|ffi|testing` explains Blood. `check/README.md` has the comparisons with the reference, which needs about 50 GB of free memory: do not run it next to `mlx-blood`.

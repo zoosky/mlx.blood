@@ -1,5 +1,7 @@
 # Checks
 
+For every day there is `./mlx-blood check $M`, which needs only `reference.bin` from here. The scripts below made that file, and they help to find the place of a mistake.
+
 These scripts compare `mlx-blood` with the `transformers` implementation, with Ollama, and with the quantizer of `fouroversix`. The results are in `specs/content/features/f001-forward-pass.md`.
 
 They need about 50 GB of free memory, so do not run `mlx-blood` at the same time as a `ref*.py` script. All of them run in a work directory with the scripts and the token files in `w/`:
@@ -42,6 +44,15 @@ for n in 0 1 2 3 4; do
     $P trace $M w/f$n.json sp$n plain $L; $P trace $M w/f$n.json sq$n quant $L
 done
 $PY w/forced.py; $PY w/pairs.py
+```
+
+## The stored reference
+
+`pack.py` makes `reference.bin` from the outputs of `ref_forced.py` (`fr*`, `fn*`), `ref.py` (`r1294`), and the disturbed run of `ref_noise.py` (`n1294`) in the work directory:
+
+```sh
+$PY w/ref_noise.py $M w/ids1294.json n1294 notrace
+$PY ../check/pack.py . ../check/reference.bin
 ```
 
 ## GPU time

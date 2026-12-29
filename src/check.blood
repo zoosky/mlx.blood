@@ -1,0 +1,149 @@
+/// The whole model against stored results of the reference, in one command and without Python.
+///
+/// check/reference.bin has the 16 most likely tokens of the implementation in transformers for every position of 6 texts, see check/pack.py.
+/// The difference at a position is the KL divergence from them, with all other tokens as one more. It counts for at most 0.1, because
+/// on a long text a few positions, where a close choice of an expert fell the other way, would otherwise decide the mean.
+namespace mlx
+
+priv const TOP: u64 = 16
+priv const CAP: f64 = 0.1f64
+
+/// A text and what the reference says about its positions from `first` on.
+priv struct Text { ids: Vec<u32>, split: u64, first: u64, top: Vec<u32>, log: Vec<f32> }
+
+/// Limits for the mean difference. The reference with a slightly disturbed embedding is at 0.0012 for the short texts, 0.0268 for the long
+/// one, and 0.0109 for its end. Eleven runs of the builds of f004 gave at most 0.0015, 0.0286, and 0.0140, and deliberate mistakes more.
+/// The reference does not quantize the inputs of the experts, so there is no noise floor for the model as it runs. Those limits come from the
+/// same builds alone, with at most 0.0067 and 0.0346. See f003 for the measurements before changing one.
+priv const SHORT_PLAIN: f64 = 0.0018f64
+priv const LONG_PLAIN: f64 = 0.03f64
+priv const LONG_END: f64 = 0.018f64
+priv const SHORT: f64 = 0.01f64
+priv const LONG: f64 = 0.038f64
+
+priv fn read_texts(path: str) -> Vec<Text> needs { std.sys.Fs } fails { MlxError } {
+    let raw = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => fail MlxError { message: "cannot read $path. Run this in the repository, or give the path" } }
+    let size = raw.len() / 4
+    let at: u64 = 1
+    let out: Vec<Text> = []
+    if size == 0 { fail MlxError { message: "$path is empty" } }
+    for _i in 0u64..word(raw, 0).to_u64() {
+        if at + 3 > size { fail MlxError { message: "$path is too short" } }
+        let n = word(raw, at).to_u64()
+        let split = word(raw, at + 1).to_u64()
+        let first = word(raw, at + 2).to_u64()
+        at += 3
+        if split == 0 || split > n || first >= n || at + n + (n - first) * 2 * TOP > size { fail MlxError { message: "$path has a bad text" } }
+        let ids: Vec<u32> = [word(raw, at + i) for i in 0u64..n]
+        at += n
+        let top: Vec<u32> = []
+        let log: Vec<f32> = []
+        for _p in first..n {
+            for i in 0u64..TOP { top.push(word(raw, at + i)) }
+            for i in 0u64..TOP { log.push(std.f32.from_bits(word(raw, at + TOP + i))) }
+            at += 2 * TOP
+        }
+        out.push(Text { ids, split, first, top, log })
+    }
+    if at != size || out.len() == 0 { fail MlxError { message: "$path has a bad length" } }
+    out
+}
+
+/// The difference at one position: q are the logarithms of the reference, and p those of the program.
+pub fn apart_at(q: [f32], p: [f32]) -> f64 {
+    let sum = 0.0f64
+    let left_q = 1.0f64
+    let left_p = 1.0f64
+    for i in 0u64..q.len() {
+        let a = q[i].to_f64()
+        let b = p[i].to_f64()
+        let x = std.f64.exp(a)
+        sum += x * (a - b)
+        left_q -= x
+        left_p -= std.f64.exp(b)
+    }
+    left_q = std.num.max(left_q, 1e-6f64)
+    left_p = std.num.max(left_p, 1e-6f64)
+    sum += left_q * std.f64.ln(left_q / left_p)
+    // A number that is none counts as the largest difference.
+    if sum < CAP { sum } else { CAP }
+}
+
+/// What a comparison found at each position: the difference, and whether the first choice is the same.
+priv struct Found { off: Vec<f64>, same: Vec<bool> }
+
+/// Runs a text and adds what it finds. The tokens from `split` on run one by one.
+priv fn compare(m: Model, x: Text, plain: bool, split: u64, mut to: Found) needs { Mlx, std.sys.Fs } fails { MlxError } {
+    let s = Stream.new()
+    s.plain = plain
+    let at: u64 = 0
+    while at < x.ids.len() {
+        let end = if at < split { std.num.min(at + CHUNK, split) } else { at + 1 }
+        let logits = advance(m, mut s, x.ids[at..end], true, "")?
+        let from = std.num.max(at, x.first)
+        if from < end {
+            let mark = mlx_mark()
+            let rows = end - from
+            let z = logits.slice([(from - at).to_i32(), 0, (end - at).to_i32(), 200058])
+            let i = (from - x.first) * TOP
+            let got = z.take_along(Arr.of_u32(x.top[i..i + rows * TOP], [rows.to_i32(), TOP.to_i32()]), 1).sub(z.lse_last()).floats(rows * TOP)?
+            let best = z.argmax_last().words(rows)?
+            for r in 0u64..rows {
+                to.off.push(apart_at(x.log[i + r * TOP..i + (r + 1) * TOP], got[r * TOP..(r + 1) * TOP]))
+                to.same.push(best[r] == x.top[i + r * TOP])
+            }
+            mlx_release(mark)
+        }
+        logits.free()
+        at = end
+    }
+    for a in s.held() { a.free() }
+}
+
+priv fn short_number(x: f64) -> str { "${std.f64.round(x * 1e5f64) / 1e5f64}" }
+
+/// Prints one line for the positions of a comparison from `from` on, and returns 1 if they are above the limit.
+priv fn report(name: str, found: Found, from: u64, limit: f64) -> u64 needs { std.sys.Stdio } fails { MlxError } {
+    let sum = 0.0f64
+    let same: u64 = 0
+    let n = found.off.len() - from
+    for i in from..found.off.len() {
+        sum += found.off[i]
+        if found.same[i] { same += 1 }
+    }
+    let mean = sum / n.to_f64()
+    let ok = mean <= limit
+    say("${if ok { "ok    " } else { "FAILED" }} $name: difference ${short_number(mean)}, limit $limit, same first choice $same of $n")?
+    if ok { 0 } else { 1 }
+}
+priv fn run(m: Model, texts: [Text], plain: bool, single: bool) -> Found needs { Mlx, std.sys.Fs } fails { MlxError } {
+    let found = Found { off: [], same: [] }
+    for x in texts { compare(m, x, plain, if single { x.split } else { x.ids.len() }, mut found)? }
+    found
+}
+
+pub fn check_model(dir: str, path: str) needs { Mlx, std.sys.Fs, std.sys.Stdio } fails { MlxError } {
+    let texts = read_texts(path)?
+    bridge()?
+    decode(dir)?
+    let m = Model.open(Weights.open(dir)?)?
+    let last = texts.len() - 1
+    let short = texts[0..last]
+    let long = texts[last..texts.len()]
+    let plain = run(m, short, true, false)?
+    let whole = run(m, short, false, false)?
+    let bad = report("short texts, plain", plain, 0, SHORT_PLAIN)?
+    bad += report("short texts", whole, 0, SHORT)?
+    // Without the quantization the program would be closer to the reference, which has none, so no limit would notice.
+    let equal: u64 = 0
+    for i in 0u64..plain.off.len() { if plain.off[i] == whole.off[i] { equal += 1 } }
+    if equal == plain.off.len() { fail MlxError { message: "the inputs of the experts are not quantized" } }
+    bad += report("short texts, token by token", run(m, short, false, true)?, 0, SHORT)?
+    let end = run(m, long, true, true)?
+    bad += report("long text, plain", end, 0, LONG_PLAIN)?
+    bad += report("its end, token by token", end, long[0].split - long[0].first, LONG_END)?
+    bad += report("long text", run(m, long, false, false)?, 0, LONG)?
+    say("peak ${mlx_peak() / 1_000_000} MB")?
+    if bad > 0 { fail MlxError { message: "$bad of 6 comparisons are above their limit" } }
+    say("all checks pass")?
+}

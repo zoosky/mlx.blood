@@ -4,6 +4,7 @@
 // and mp_release frees those made since a mark, so that Blood does not free each intermediate result. mp_keep takes one off the list.
 //
 // Errors are sticky: the first message of MLX is kept, a failed call returns 0, and mp_eval and mp_read report it.
+// mp_error hands the message over and forgets it, so that work can go on. An array of a failed call stays unusable.
 #include <mlx/c/mlx.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -30,10 +31,12 @@ static uint64_t put(int rc, mlx_array a) {
 #define BAD(what) do { on_error(what, NULL); return 0; } while (0)
 static const mlx_optional_int none_int = {0, false};
 
+// The message, which is forgotten with this call.
 size_t mp_error(uint8_t *buf, size_t len) {
     size_t n = strlen(err);
     if (n > len) n = len;
     memcpy(buf, err, n);
+    err[0] = 0;
     return n;
 }
 

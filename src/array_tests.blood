@@ -1,0 +1,177 @@
+/// The operations of the shim against the same numbers from the CPU, and the decoders. Needs a GPU, and no model.
+namespace mlx
+
+/// Whole numbers from -8 to 8, so that sums and products are exact.
+priv fn small(seed: u64, n: u64) -> Vec<f32> {
+    let state = seed * 7919 + 17
+    let v: Vec<f32> = []
+    for _i in 0u64..n {
+        state = (state * 1103515245 + 12345) % 2147483648
+        v.push((state / 65536 % 17).to_f32() - 8.0f32)
+    }
+    v
+}
+priv fn same(what: str, a: Arr, want: [f32]) needs { Mlx } fails { MlxError } { near(what, a, want, 0.0f32)? }
+priv fn near(what: str, a: Arr, want: [f32], most: f32) needs { Mlx } fails { MlxError } {
+    let got = a.floats(want.len())?
+    for i in 0u64..want.len() {
+        if !((got[i] - want[i]).abs() <= most * std.num.max(want[i].abs(), 1.0f32)) { fail MlxError { message: "$what: ${got[i]} for ${want[i]} at $i" } }
+    }
+}
+
+test "the operations on numbers" (seed: u64) {
+    provide { Mlx } {
+        mlx_open()?
+        let x = small(seed, 12)
+        let y = [v + 9.0f32 for v in small(seed + 1, 12)]
+        let a = Arr.of_f32(x, [3, 4])
+        let b = Arr.of_f32(y, [3, 4])
+        same("add", a.add(b), [x[i] + y[i] for i in 0u64..12])?
+        same("sub", a.sub(b), [x[i] - y[i] for i in 0u64..12])?
+        same("mul", a.mul(b), [x[i] * y[i] for i in 0u64..12])?
+        near("div", a.div(b), [x[i] / y[i] for i in 0u64..12], 1e-6f32)?
+        same("max", a.max(b), [std.num.max(x[i], y[i]) for i in 0u64..12])?
+        same("min", a.min(b), [std.num.min(x[i], y[i]) for i in 0u64..12])?
+        same("lt", a.lt(b), [if x[i] < y[i] { 1.0f32 } else { 0.0f32 } for i in 0u64..12])?
+        same("le and both", a.le(b).both(b.le(a)), [if x[i] == y[i] { 1.0f32 } else { 0.0f32 } for i in 0u64..12])?
+        same("pick", pick(a.lt(b), a, b), [std.num.min(x[i], y[i]) for i in 0u64..12])?
+        same("bits and shr", b.to(U32).bits(whole(6.0f32)).shr(whole(1.0f32)), [((y[i].to_u32() & 6) >> 1).to_f32() for i in 0u64..12])?
+        same("abs, neg, square, scale", a.neg().abs().square().scale(0.5f32), [x[i] * x[i] * 0.5f32 for i in 0u64..12])?
+        near("exp", a.exp(), [std.f32.exp(v) for v in x], 1e-6f32)?
+        near("ln", b.ln(), [std.f64.ln(v.to_f64()).to_f32() for v in y], 1e-6f32)?
+        near("log1p", b.log1p(), [std.f64.ln(v.to_f64() + 1.0f64).to_f32() for v in y], 1e-6f32)?
+        near("sqrt", b.sqrt(), [std.f32.sqrt(v) for v in y], 1e-6f32)?
+        near("rsqrt", b.rsqrt(), [1.0f32 / std.f32.sqrt(v) for v in y], 1e-6f32)?
+        near("sigmoid", a.sigmoid(), [1.0f32 / (1.0f32 + std.f32.exp(-v)) for v in x], 1e-6f32)?
+        near("tanh", a.tanh(), [1.0f32 - 2.0f32 / (1.0f32 + std.f32.exp(2.0f32 * v)) for v in x], 1e-6f32)?
+    }
+}
+test "the operations on axes and rows" (seed: u64) {
+    provide { Mlx } {
+        mlx_open()?
+        let x = small(seed, 24)
+        let a = Arr.of_f32(x, [2, 3, 4])
+        same("permute", a.permute([2, 0, 1]), [x[(i / 3 % 2) * 12 + i % 3 * 4 + i / 6] for i in 0u64..24])?
+        same("slice", a.slice([1, 0, 1, 2, 2, 3]), [x[13], x[14], x[17], x[18]])?
+        same("broadcast", a.slice([0, 0, 0, 1, 1, 4]).broadcast([2, 1, 4]), [x[i % 4] for i in 0u64..8])?
+        same("concat", concat([a, a.slice([0, 0, 0, 1, 3, 4])], 0), [x[i % 24] for i in 0u64..36])?
+        same("take", a.take(Arr.of_u32([2, 0], [2]), 1), [x[i / 8 * 12 + (if i / 4 % 2 == 0 { 2u64 } else { 0u64 }) * 4 + i % 4] for i in 0u64..16])?
+        let rows = a.reshape([6, 4])
+        let order = rows.argsort_last()
+        let sorted = rows.take_along(order, 1).floats(24)?
+        for r in 0u64..6 {
+            for c in 1u64..4 { assert sorted[r * 4 + c - 1] <= sorted[r * 4 + c] }
+            assert sorted[r * 4] + sorted[r * 4 + 1] + sorted[r * 4 + 2] + sorted[r * 4 + 3] == x[r * 4] + x[r * 4 + 1] + x[r * 4 + 2] + x[r * 4 + 3]
+        }
+        same("max_last", rows.max_last(), [sorted[r * 4 + 3] for r in 0u64..6])?
+        same("argmax_last", rows.take_along(rows.argmax_last().reshape([6, 1]), 1), [sorted[r * 4 + 3] for r in 0u64..6])?
+        same("sum_last", rows.sum_last(), [x[r * 4] + x[r * 4 + 1] + x[r * 4 + 2] + x[r * 4 + 3] for r in 0u64..6])?
+        same("sum", a.sum(0), [x[i] + x[12 + i] for i in 0u64..12])?
+        let total = [std.f32.exp(x[r * 4]) + std.f32.exp(x[r * 4 + 1]) + std.f32.exp(x[r * 4 + 2]) + std.f32.exp(x[r * 4 + 3]) for r in 0u64..6]
+        near("lse_last", rows.lse_last().exp().div(Arr.of_f32(total, [6, 1])), [1.0f32 for _r in 0u64..6], 1e-5f32)?
+        near("softmax_last", rows.softmax_last(), [std.f32.exp(x[i]) / total[i / 4] for i in 0u64..24], 1e-6f32)?
+        same("arange", arange(3, 7, F32), [3.0f32, 4.0f32, 5.0f32, 6.0f32])?
+        let changed = rows.put(zeros([2, 4], F32), 3)
+        same("put", changed, [if i / 4 == 3 || i / 4 == 4 { 0.0f32 } else { x[i] } for i in 0u64..24])?
+        same("the array before a put", rows, x)?
+        let left = Arr.of_f32(x[0..6], [2, 3])
+        let right = Arr.of_f32(x[6..18], [3, 4])
+        same("matmul", left.matmul(right), [x[i / 4 * 3] * x[6 + i % 4] + x[i / 4 * 3 + 1] * x[10 + i % 4] + x[i / 4 * 3 + 2] * x[14 + i % 4] for i in 0u64..8])?
+        same("project", left.project(right), left.matmul(right).floats(8)?)?
+    }
+}
+test "types and the rounding to bfloat16" {
+    provide { Mlx } {
+        mlx_open()?
+        // 1 + 2^-7 is a bfloat16. 1 + 2^-8 lies between two and goes to the even one, and 1 + 3 * 2^-8 to 1 + 2^-6.
+        let x = Arr.of_f32([1.0078125f32, 1.00390625f32, 1.01171875f32, -3.0f32], [4])
+        let want = [1.0078125f32, 1.0f32, 1.015625f32, -3.0f32]
+        same("to(BF16)", x.to(BF16), want)?
+        same("rounded", x.rounded(), want)?
+        mlx_precise(true)
+        let free = x.rounded().floats(4)?
+        mlx_precise(false)
+        assert free[1] == 1.00390625f32
+        assert Arr.of_f32([1.0f32], [1]).view(U32).words(1)?[0] == 0x3F800000
+        let all = Arr.of_bytes([0x00u8, 0x38, 0x40, 0xC0, 0x77, 0x01], [6], U8)
+        let codes = cpu_decode([0x00u8, 0x38, 0x40, 0xC0, 0x77, 0x01], [127u8], 1, 6, true)
+        same("from_fp8", all.from_fp8(), codes)?
+        assert all.from_fp8().to_fp8().bytes(6, 1)? == [0x00u8, 0x38, 0x40, 0xC0, 0x77, 0x01]
+    }
+}
+test "an error comes back once and the lists of arrays stay right" {
+    provide { Mlx } {
+        mlx_open()?
+        let mark = mlx_mark()
+        let kept = num(3.0f32).add(num(4.0f32)).keep()
+        let live = num(5.0f32)
+        let _gone = num(6.0f32)
+        mlx_sweep(mark, [live])
+        assert mlx_mark() == mark + 1
+        same("live", live, [5.0f32])?
+        mlx_release(mark)
+        assert mlx_mark() == mark
+        same("kept", kept, [7.0f32])?
+        kept.free()
+        mlx_release(mark)
+        for bad in 0u64..3 {
+            let a = zeros([2, 3], F32)
+            let r = match bad { 0 => a.matmul(a), 1 => a.put(a, 1), _ => kernel("no_function", "", "this is not Metal;", [a], [1], [1, 1, 1]) }
+            let caught = try {
+                eval([r])?
+                false
+            } catch { MlxError { .. } => true }
+            assert caught
+        }
+        // The next operation works again.
+        same("after errors", num(1.0f32).add(num(1.0f32)), [2.0f32])?
+    }
+}
+test "MLX decodes both packed formats as the CPU does" (seed: u64) {
+    provide { Mlx } {
+        mlx_open()?
+        let state = seed * 7919 + 17
+        for fp8 in [false, true] {
+            // 4 rows of 64 numbers. No byte is a NaN.
+            let codes: Vec<u8> = []
+            for _i in 0u64..4 * (if fp8 { 64u64 } else { 32u64 }) {
+                state = (state * 1103515245 + 12345) % 2147483648
+                codes.push((state / 65536 % 256).to_u8() & (if fp8 { 0xF7u8 } else { 0xFFu8 }))
+            }
+            let sizes: Vec<u8> = []
+            let groups: u64 = if fp8 { 2 } else { 4 }
+            for _i in 0u64..4 * groups {
+                state = (state * 1103515245 + 12345) % 2147483648
+                sizes.push((if fp8 { 120 + state / 65536 % 16 } else { state / 65536 % 120 }).to_u8())
+            }
+            let want = cpu_decode(codes, sizes, 4, 64, fp8)
+            let w = Arr.of_bytes(codes, [1, 4, if fp8 { 64 } else { 32 }], U8).view(U32)
+            let s = Arr.of_bytes(sizes, [1, 4, groups.to_i32()], U8)
+            same("dequantize", dequantize(w, s, fp8), want)?
+            let x = small(seed + 1, 64)
+            let sums: Vec<f32> = []
+            let most = 0.0f32
+            for r in 0u64..4 {
+                let sum = 0.0f64
+                for c in 0u64..64 {
+                    let t = want[r * 64 + c].to_f64() * x[c].to_f64()
+                    sum += t
+                    most = std.num.max(most, t.abs().to_f32())
+                }
+                sums.push(sum.to_f32())
+            }
+            let got = gather_qmm(Arr.of_f32(x, [1, 1, 64]), w, s, Arr.of_u32([0], [1]), fp8, false).floats(4)?
+            for r in 0u64..4 { assert (got[r] - sums[r]).abs() <= most * 64.0f32 * 1e-6f32 }
+        }
+    }
+}
+test "the difference to the reference" {
+    let q = [std.f64.ln(0.5f64).to_f32(), std.f64.ln(0.25f64).to_f32()]
+    let p = [std.f64.ln(0.4f64).to_f32(), std.f64.ln(0.4f64).to_f32()]
+    assert apart_at(q, q).abs() < 1e-6f64
+    // 0.5 ln(0.5 / 0.4) + 0.25 ln(0.25 / 0.4) + 0.25 ln(0.25 / 0.2)
+    assert (apart_at(q, p) - 0.0498566f64).abs() < 1e-5f64
+    // Large differences and numbers that are none count as the most.
+    assert apart_at(q, [-9.0f32, -9.0f32]) == 0.1f64
+    assert apart_at(q, [std.f32.from_bits(0x7FC00000), p[1]]) == 0.1f64
+}

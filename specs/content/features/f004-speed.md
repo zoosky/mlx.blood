@@ -2,7 +2,7 @@
 title: "Speed"
 uid: 01a2bea9-3331-7797-8519-9b3dd80a7d76
 alias: "f004"
-state: "in_progress"
+state: "done"
 priority: "high"
 complexity: "high"
 epic: "e001"
@@ -15,7 +15,7 @@ acceptance:
   - text: "The largest part is reduced, with the tokens per second before and after in this page."
     done: true
   - text: "The checks of F003 pass."
-    done: false
+    done: true
 file_refs: ["src/model.blood", "src/mlx_shim.c", "src/quant.blood", "src/quant_tests.blood", "src/mix.blood", "src/mix_tests.blood", "src/attn.blood", "src/attn_tests.blood", "src/experts.blood", "src/experts_tests.blood", "check/gpu_time.m", "check/gpu_time.py"]
 related: ["e001"]
 ---
@@ -250,7 +250,9 @@ These are 59 tokens, in turns, 3 runs for the first row and 2 for the others. On
 
 The rows that go token by token are those that test the new functions with the real weights. The others show that longer steps did not change.
 
-## Next
+## Left for later
+
+`./mlx-blood check` of [F003](/features/f003-fast-checks) passes for step 8. These items are small:
 
 1. The rest of a prompt. The last step can have fewer than 64 tokens, and then each of them takes about 3.3 ms, as before step 7.
 2. Conversions between f32 and bfloat16, below 1 ms.

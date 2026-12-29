@@ -76,6 +76,7 @@ pub fn check_decode(w: Weights, layer: u64, part: str, expert: u64) -> str needs
         worst = std.num.max(worst, (y[r].to_f64() - sum).abs() / std.num.max(size, 1e-30f64))
     }
     mlx_release(mark)
+    if wrong > 0 || !(worst < 1e-6f64) { fail MlxError { message: "layer $layer $part expert $expert: $wrong of ${rows * cols} values differ, product off by $worst" } }
     let scale = if fp8 { "" } else {
         let amax = f32s(w.raw("${n}_amax")?)[expert]
         let den = f32s(w.raw("${n}_outer_scale_denominator")?)[0]

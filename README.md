@@ -13,6 +13,7 @@ brew install mlx-c
 blood build mlx.main --release -o mlx-blood
 ./mlx-blood bridge    # a matrix product on the GPU against the CPU
 blood test            # needs the GPU, but no model
+./mlx-blood check $M  # the whole model against stored results of the reference, in 22 seconds. M is explained below
 ```
 
 `src/package.blood` expects Homebrew in `/opt/homebrew`.
@@ -39,6 +40,7 @@ This prints the time and the new token IDs. `blood_cpp tokenize` of llama.blood 
 | `src/attn.blood` | Attention and the convolutions, with Metal functions between the products |
 | `src/experts.blood` | The mixture of experts, with Metal functions between the packed products |
 | `src/mix.blood` | The depth mix, the norms, and the blend with a message, as Metal functions |
+| `src/check.blood` | The check of the whole model |
 | `src/decode.blood` | A decoder of the expert weights on the CPU, to check MLX |
 | `check/` | Comparisons with other implementations, see its README |
 | `specs/` | Goals, decisions, and results |
