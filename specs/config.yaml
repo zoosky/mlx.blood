@@ -2,6 +2,7 @@ site:
   name: "mlx.blood"
   description: "Specs of mlx.blood: Inkling 2 Mini on Apple Silicon, in Blood on MLX."
   language: "en"
+  timezone: "Europe/Zurich"
   # The engineeringdocs theme measures URL depth with literal segment counts
   # (section navigation, Live counts), so the site keeps the no-slash URLs.
   trailing_slash: never
