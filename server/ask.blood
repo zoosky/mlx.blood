@@ -19,6 +19,10 @@ pub struct Ask {
     pub stream: bool
     /// Sends a last chunk with the number of tokens.
     pub usage: bool
+    /// The model may call tools. Otherwise what looks like a call is text.
+    pub tools: bool
+    /// Several calls in one answer. Without it, the answer ends after the first one.
+    pub many: bool
 }
 
 priv const MAX_STOPS: u64 = 16
@@ -68,7 +72,17 @@ priv fn refuse_unknown(v: std.json.Value) fails { Refused } {
         if kind != "text" { fail bad("a response_format other than text is not supported") }
     }
     if mlx.field_of(v, "functions") is .Some(_) { fail bad("functions are not supported, use tools") }
-    if mlx.field_of(v, "tools") is .Some(t) { if !t.is_array() || t.len() > 0 { fail bad("tools are not supported yet") } }
+}
+
+/// Whether the request offers tools that the model may use.
+priv fn offers_tools(v: std.json.Value) -> bool fails { Refused } {
+    let given = (mlx.field_of(v, "tools") ?? std.json.Value.Null).len() > 0
+    let .Some(c) = mlx.field_of(v, "tool_choice") else { return given }
+    match c.as_str() ?? "" {
+        "none" => false
+        "auto" => given
+        _ => fail bad("only auto and none are supported as tool_choice")
+    }
 }
 
 /// Checks the body of a request and makes its tokens. `effort` counts when the request names none.
@@ -94,11 +108,13 @@ pub fn ask_of(tok: mlx.Tokenizer, body: [u8], effort: str) -> Ask fails { Refuse
     let usage = if mlx.field_of(v, "stream_options") is .Some(o) { flag(o, "include_usage")? } else { false }
     let stops = stop_list(v)?
     let stream = flag(v, "stream")?
+    let tools = offers_tools(v)?
+    let many = if mlx.field_of(v, "parallel_tool_calls") is .Some(_) { flag(v, "parallel_tool_calls")? } else { true }
     let prompt = try {
         let own = mlx.text_field(v, "reasoning_effort")?
-        mlx.request_ids(tok, v, if own == "" { effort } else { own })?
+        mlx.request_ids(tok, v, if own == "" { effort } else { own }, tools)?
     } catch { mlx.MlxError { message } => fail bad(message) }
     if prompt.len() >= mlx.ROOM { fail Refused { status: 400, message: "the messages have ${prompt.len()} tokens, and with the answer more than ${mlx.ROOM} are not supported", code: "context_length_exceeded" } }
     let room = mlx.ROOM - prompt.len()
-    Ask { prompt, limit: if limit == 0 { room } else { std.num.min(limit, room) }, temp, top_p, seed, stops, stream, usage }
+    Ask { prompt, limit: if limit == 0 { room } else { std.num.min(limit, room) }, temp, top_p, seed, stops, stream, usage, tools, many }
 }

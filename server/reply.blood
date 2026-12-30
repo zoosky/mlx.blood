@@ -46,6 +46,18 @@ pub fn Stops.push(mut f: Stops, text: str) -> str {
 }
 pub fn Stops.finish(mut f: Stops) -> str { std.mem.take(mut f.held) }
 
+/// A call of a tool. The arguments are a JSON object as text.
+pub struct Call { pub name: str, pub args: str }
+
+/// The call that the model wrote as {"name": NAME, "args": OBJECT}.
+pub fn call_of(raw: str) -> Option<Call> {
+    let .Ok(v) = try std.json.Value.parse(raw) else { return .None }
+    let name = mlx.text_field(v, "name") ?? ""
+    if name == "" { return .None }
+    let .Some(args) = mlx.field_of(v, "args") else { return .Some(Call { name, args: "{}" }) }
+    if args.is_object() { .Some(Call { name, args: args.encode() }) } else { .None }
+}
+
 /// An answer on its way out. `out` has the bytes that are not sent yet.
 pub struct Reply {
     pub id: str
@@ -58,11 +70,13 @@ pub struct Reply {
     pub made: u64
     text: str
     thought: str
+    /// The calls so far, as JSON without the braces.
+    pub calls: Vec<str>
     pub out: std.bytes.Bytes
 }
 
 pub fn Reply.new(id: str, created: i64, stream: bool, usage: bool, asked: u64) -> Reply {
-    let r = Reply { id: id.clone(), created, stream, usage, asked, cached: 0, made: 0, text: "", thought: "", out: std.bytes.Bytes.new() }
+    let r = Reply { id: id.clone(), created, stream, usage, asked, cached: 0, made: 0, text: "", thought: "", calls: [], out: std.bytes.Bytes.new() }
     if stream { r.delta("{\"role\":\"assistant\",\"content\":\"\"}") }
     r
 }
@@ -81,8 +95,17 @@ pub fn Reply.think(mut r: Reply, text: str) {
     if r.stream { r.delta("{\"reasoning_content\":${quote(text)}}") } else { r.thought.push(text) }
 }
 
-/// Ends the answer. `reason` is stop or length.
-pub fn Reply.end(mut r: Reply, reason: str) {
+/// The IDs of calls must differ within a conversation, so they contain that of the answer.
+pub fn Reply.call(mut r: Reply, c: Call) {
+    let n = r.calls.len()
+    let text = "\"id\":\"call_${r.id[9..r.id.len()]}-$n\",\"type\":\"function\",\"function\":{\"name\":${quote(c.name)},\"arguments\":${quote(c.args)}}"
+    if r.stream { r.delta("{\"tool_calls\":[{\"index\":$n,$text}]}") }
+    r.calls.push(text)
+}
+
+/// Ends the answer. `why` is stop or length.
+pub fn Reply.end(mut r: Reply, why: str) {
+    let reason = if why == "stop" && r.calls.len() > 0 { "tool_calls" } else { why }
     let usage = "{\"prompt_tokens\":${r.asked},\"completion_tokens\":${r.made},\"total_tokens\":${r.asked + r.made},\"prompt_tokens_details\":{\"cached_tokens\":${r.cached}}}"
     if r.stream {
         r.chunk("{\"index\":0,\"delta\":{},\"logprobs\":null,\"finish_reason\":\"$reason\"}", "null")
@@ -90,6 +113,8 @@ pub fn Reply.end(mut r: Reply, reason: str) {
         r.out.push_str("data: [DONE]\n\n")
         return
     }
+    let content = if r.text == "" && r.calls.len() > 0 { "null" } else { quote(r.text) }
+    let calls = if r.calls.is_empty() { "" } else { ",\"tool_calls\":[{${std.text.join(r.calls, "},{")}}]" }
     let thought = if r.thought == "" { "" } else { ",\"reasoning_content\":${quote(r.thought)}" }
-    r.out.push_str("{\"id\":\"${r.id}\",\"object\":\"chat.completion\",\"created\":${r.created},\"model\":\"$MODEL\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":${quote(r.text)}$thought},\"logprobs\":null,\"finish_reason\":\"$reason\"}],\"usage\":$usage}")
+    r.out.push_str("{\"id\":\"${r.id}\",\"object\":\"chat.completion\",\"created\":${r.created},\"model\":\"$MODEL\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":$content$thought$calls},\"logprobs\":null,\"finish_reason\":\"$reason\"}],\"usage\":$usage}")
 }

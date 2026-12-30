@@ -6,7 +6,7 @@ priv fn chat_marks() -> Tokenizer {
 }
 priv fn ids_of(body: str) -> Vec<u32> fails { MlxError } {
     let v = std.json.Value.parse(body) catch { std.json.Bad { .. } => fail MlxError { message: "no JSON" } }
-    request_ids(chat_marks(), v, "none")?
+    request_ids(chat_marks(), v, "none", true)?
 }
 priv fn refusal(body: str) -> str {
     try {

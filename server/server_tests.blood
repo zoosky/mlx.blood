@@ -77,7 +77,11 @@ test "what is not supported is refused" {
         (r#","presence_penalty":0.5"#, "presence_penalty is not supported"),
         (r#","logit_bias":{"5":1}"#, "logit_bias is not supported"),
         (r#","response_format":{"type":"json_object"}"#, "a response_format other than text is not supported"),
-        (r#","tools":[{}]"#, "tools are not supported yet"),
+        (r#","tools":[{}]"#, "a tool has no type"),
+        (r#","tools":{}"#, "tools must be a list"),
+        (r#","tools":[],"tool_choice":"required""#, "only auto and none are supported as tool_choice"),
+        (r#","tool_choice":{"type":"function","function":{"name":"f"}}"#, "only auto and none are supported as tool_choice"),
+        (r#","parallel_tool_calls":1"#, "parallel_tool_calls must be true or false"),
         (r#","reasoning_effort":"lots""#, "unknown effort lots, use none, minimal, low, medium, high, xhigh, or max"),
     ]
     for c in cases { assert refusal_of(c.0) == c.1 }
@@ -104,6 +108,41 @@ test "a stream and a whole answer in the format of OpenAI" {
     assert parts.len() == 5
     assert parts[4] == "data: [DONE]"
     for i in 0u64..4 { assert std.json.Value.parse(parts[i][6..parts[i].len()])?.is_object() }
+}
+
+test "tools are offered unless the request says none" {
+    let tools = r#","tools":[{"type":"function","function":{"name":"f"}}]"#
+    let a = ask_with(tools)?
+    assert a.tools && a.many
+    let b = ask_with("$tools,\"tool_choice\":\"none\",\"parallel_tool_calls\":false")?
+    assert !b.tools && !b.many
+    assert b.prompt == ask_with("")?.prompt
+    assert !ask_with(r#","tools":[]"#)?.tools
+}
+
+test "a call from the text of the model" {
+    let c = call_of(r#"{"name":"f","args":{"b":[1.50,{"c":"é\n"}],"a":null}}"#) ?? Call { name: "", args: "" }
+    assert c.name == "f" && c.args == r#"{"b":[1.50,{"c":"é\n"}],"a":null}"#
+    assert (call_of(r#"{"name":"f"}"#) ?? Call { name: "", args: "" }).args == "{}"
+    for raw in ["", "f", r#"{"args":{}}"#, r#"{"name":"","args":{}}"#, r#"{"name":"f","args":[1]}"#, r#"{"name":"f","args":{"a":"#] { assert call_of(raw) is .None }
+}
+test "calls in a whole answer and in a stream" {
+    let r = Reply.new("chatcmpl-7-3", 5, false, false, 10)
+    r.call(Call { name: "f", args: "{\"a\":\"x\"}" })
+    r.call(Call { name: "g", args: "{}" })
+    r.end("stop")
+    let v = std.json.Value.parse_bytes(r.out.view_of())?.get("choices")?.at(0)?
+    assert v.get("finish_reason")?.as_str() == .Some("tool_calls")
+    assert v.get("message")?.encode() == r#"{"role":"assistant","content":null,"tool_calls":[{"id":"call_7-3-0","type":"function","function":{"name":"f","arguments":"{\"a\":\"x\"}"}},{"id":"call_7-3-1","type":"function","function":{"name":"g","arguments":"{}"}}]}"#
+    let s = Reply.new("chatcmpl-7-3", 5, true, false, 10)
+    s.out.clear()
+    s.call(Call { name: "f", args: "{}" })
+    let text = std.text.from_utf8_slice(s.out.view_of())?
+    assert std.json.Value.parse(text[6..text.len()])?.get("choices")?.at(0)?.get("delta")?.encode() == r#"{"tool_calls":[{"index":0,"id":"call_7-3-0","type":"function","function":{"name":"f","arguments":"{}"}}]}"#
+    // An answer that was cut off says so, also after a call.
+    s.out.clear()
+    s.end("length")
+    assert std.text.from_utf8_slice(s.out.view_of())?.contains(r#""finish_reason":"length""#)
 }
 
 test "only programs on this computer get in" {

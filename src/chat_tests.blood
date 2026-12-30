@@ -50,7 +50,7 @@ test "characters wait for all of their bytes" {
 }
 
 priv fn marks_only() -> Tokenizer {
-    Tokenizer.of([], ["<|message_user|>", "<|message_model|>", "<|message_system|>", "<|content_text|>", "<|content_thinking|>", "<|end_message|>", "<|content_model_end_sampling|>"])
+    Tokenizer.of([], ["<|message_user|>", "<|message_model|>", "<|message_system|>", "<|content_text|>", "<|content_thinking|>", "<|end_message|>", "<|content_model_end_sampling|>", "<|content_invoke_tool_json|>"])
 }
 
 test "a question has the system text, the effort, and the text" {

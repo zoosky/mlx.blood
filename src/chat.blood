@@ -63,11 +63,11 @@ pub fn cut_question(ids: [u32], question: u64, at: u64) -> Vec<u32> {
 pub enum Part { Name, Text, Aside }
 
 /// Sorts the tokens of an answer into its parts.
-/// `open` tells that a message has begun and not ended.
-pub struct Answer { pub part: Part, pub open: bool, joiner: Joiner, start: u32, text: u32, close: u32, pub stop: u32 }
+/// `open` tells that a message has begun and not ended, and `calling` that the part is the JSON of a tool call, which is an Aside too.
+pub struct Answer { pub part: Part, pub open: bool, joiner: Joiner, start: u32, text: u32, close: u32, pub stop: u32, invoke: u32, pub calling: bool }
 
 pub fn Answer.new(tok: Tokenizer) -> Answer fails { MlxError } {
-    Answer { part: Part.Name, open: false, joiner: Joiner.new(), start: tok.mark("<|message_model|>")?, text: tok.mark("<|content_text|>")?, close: tok.mark("<|end_message|>")?, stop: tok.mark("<|content_model_end_sampling|>")? }
+    Answer { part: Part.Name, open: false, joiner: Joiner.new(), start: tok.mark("<|message_model|>")?, text: tok.mark("<|content_text|>")?, close: tok.mark("<|end_message|>")?, stop: tok.mark("<|content_model_end_sampling|>")?, invoke: tok.mark("<|content_invoke_tool_json|>")?, calling: false }
 }
 
 /// The text that token `id` completes, which belongs to the part before the token.
@@ -76,6 +76,7 @@ pub fn Answer.take(mut a: Answer, tok: Tokenizer, id: u32) -> str {
     let left = a.joiner.finish()
     a.part = if id == a.start || id == a.close || id == a.stop { Part.Name } else if id == a.text { Part.Text } else { Part.Aside }
     a.open = id != a.close && id != a.stop
+    a.calling = id == a.invoke
     left
 }
 pub fn Answer.finish(mut a: Answer) -> str { a.joiner.finish() }
@@ -435,7 +436,7 @@ pub fn check_texts(dir: str, path: str) needs { std.sys.Fs, std.sys.Stdio } fail
     }
     for x in known.requests {
         let body = std.json.Value.parse(x.body) catch { std.json.Bad { .. } => fail MlxError { message: "$path has a request that is not JSON" } }
-        if request_ids(tok, body, x.effort)? != x.ids { fail MlxError { message: "other tokens than the reference in the request: ${x.body}" } }
+        if request_ids(tok, body, x.effort, true)? != x.ids { fail MlxError { message: "other tokens than the reference in the request: ${x.body}" } }
     }
     say("ok     tokens: ${known.texts.len()} texts, ${known.chats.len()} chats, ${known.talks.len()} conversations, and ${known.requests.len()} requests as in the reference")?
 }

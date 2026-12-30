@@ -34,7 +34,7 @@ Run `accent new` in `specs/`. It takes the next free number and fills in the fie
 accent new --path content/features feature "Sampling"
 accent new --path content/bugs bug "Prompt of one token fails"
 accent new --path content/decisions decision "Copy the tokenizer"
-accent new --path content/epics epic "Server"
+accent new --path content/epics epic "Vision"
 accent new --path content/glossary/terms glossary "Kernel" --field definition="A function that runs on the GPU."
 ```
 

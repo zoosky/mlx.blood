@@ -145,15 +145,15 @@ priv fn put_answer(tok: Tokenizer, m: std.json.Value, mut calls: Vec<Known_call>
     out.push(tok.mark("<|content_model_end_sampling|>")?)
 }
 
-/// The tokens of the `messages` and `tools` of a request. The model starts its answer on its own.
-pub fn request_ids(tok: Tokenizer, body: std.json.Value, effort: str) -> Vec<u32> fails { MlxError } {
+/// The tokens of the `messages` of a request, and of its `tools` unless they are not `offered`. The model starts its answer on its own.
+pub fn request_ids(tok: Tokenizer, body: std.json.Value, effort: str, offered: bool) -> Vec<u32> fails { MlxError } {
     let list = field_of(body, "messages") ?? fail wrong("messages is missing")
     if !list.is_array() || list.len() == 0 { fail wrong("messages must be a list with at least one message") }
     let out: Vec<u32> = []
     let calls: Vec<Known_call> = []
     if field_of(body, "tools") is .Some(t) {
         let specs = tool_specs(t)?
-        if specs != "" { block(tok, "<|message_system|>", "tool_declare", "<|content_xml|>", specs, mut out)? }
+        if offered && specs != "" { block(tok, "<|message_system|>", "tool_declare", "<|content_xml|>", specs, mut out)? }
     }
     // The effort comes before the first message that is not of the system.
     let told = false

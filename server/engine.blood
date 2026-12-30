@@ -16,6 +16,8 @@ priv struct Job {
     answer: mlx.Answer
     stops: Stops
     reply: Reply
+    /// The JSON of the call that the model writes.
+    call: str
     /// The token that was made last, and that the model has not read.
     last: Option<u32>
     begun: bool
@@ -52,7 +54,7 @@ pub fn Engine.add(mut en: Engine, id: u64, body: [u8], created: i64, seed: u64) 
     en.jobs.push(Job {
         id, by: mlx.Sampler.new(ask.temp, ask.top_p, ask.seed ?? seed), answer, stops: Stops.new(ask.stops),
         reply: Reply.new("chatcmpl-${en.boot}-$id", created, stream, ask.usage, ask.prompt.len()),
-        ask, last: .None, begun: false, done: false, broken: false, sent: 0, came: std.perf.now_ns(), first: 0,
+        ask, call: "", last: .None, begun: false, done: false, broken: false, sent: 0, came: std.perf.now_ns(), first: 0,
     })
     stream
 }
@@ -127,22 +129,36 @@ priv fn Engine.compute(mut en: Engine) needs { mlx.Mlx, std.sys.Fs, std.sys.Stdi
 priv fn Engine.accept(mut en: Engine, id: u32) needs { std.sys.Stdio } {
     en.jobs[0].last = .Some(id)
     let before = en.jobs[0].answer.part
+    let calling = en.jobs[0].answer.calling
     let piece = en.jobs[0].answer.take(en.tok, id)
-    en.put(before, piece)
+    en.put(before, calling, piece)
+    // Every special token ends a call.
+    if calling && id >= en.tok.first_special { en.close_call() }
     if id == en.jobs[0].answer.stop { return en.end("stop") }
     en.jobs[0].reply.made += 1
-    if en.jobs[0].stops.hit { return en.end("stop") }
+    if en.jobs[0].stops.hit || (en.jobs[0].reply.calls.len() > 0 && !en.jobs[0].ask.many) { return en.end("stop") }
     if en.jobs[0].reply.made >= en.jobs[0].ask.limit {
         let left = en.jobs[0].answer.finish()
-        en.put(en.jobs[0].answer.part, left)
+        let part = en.jobs[0].answer.part.clone()
+        let open = en.jobs[0].answer.calling
+        en.put(part, open, left)
+        en.close_call()
         en.end("length")
     }
 }
-priv fn Engine.put(mut en: Engine, part: mlx.Part, text: str) {
-    if part == mlx.Part.Text {
+priv fn Engine.put(mut en: Engine, part: mlx.Part, calling: bool, text: str) {
+    if calling {
+        en.jobs[0].call.push(text)
+    } else if part == mlx.Part.Text {
         let ready = en.jobs[0].stops.push(text)
         en.jobs[0].reply.say(ready)
     } else if part == mlx.Part.Aside { en.jobs[0].reply.think(text) }
+}
+/// Hands out the call that the model has written. If it was cut off, is no JSON, or no tools were offered, it is text.
+priv fn Engine.close_call(mut en: Engine) {
+    let raw = std.mem.take(mut en.jobs[0].call)
+    if raw == "" { return }
+    if en.jobs[0].ask.tools && call_of(raw) is .Some(c) { en.jobs[0].reply.call(c) } else { en.jobs[0].reply.say(raw) }
 }
 priv fn Engine.end(mut en: Engine, reason: str) needs { std.sys.Stdio } {
     let rest = en.jobs[0].stops.finish()

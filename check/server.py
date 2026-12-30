@@ -109,6 +109,82 @@ def talk():
     check("each question goes on from the one before", cached[1][0] >= cached[0][1] and cached[2][0] >= cached[1][1], str(cached))
 
 
+def tool(name, about, **fields):
+    return {"type": "function", "function": {"name": name, "description": about, "parameters": {"type": "object", "properties": {k: {"type": "string", "description": v} for k, v in fields.items()}, "required": list(fields)}}}
+
+
+def tools():
+    weather = tool("get_weather", "The weather in a city now.", city="The name of the city")
+    q = [{"role": "user", "content": "How is the weather in Basel? Use the tool."}]
+    whole = ask(q, tools=[weather])
+    m = whole.choices[0]
+    calls = m.message.tool_calls or []
+    check("a call of a tool", m.finish_reason == "tool_calls" and len(calls) == 1 and calls[0].function.name == "get_weather" and json.loads(calls[0].function.arguments) == {"city": "Basel"}, str(calls and calls[0].function))
+    with client.chat.completions.stream(model="any", messages=q, tools=[weather], temperature=0) as s:
+        for _ in s:
+            pass
+        n = s.get_final_completion().choices[0]
+    check("a stream has the same call", n.finish_reason == "tool_calls" and [c.function.arguments for c in n.message.tool_calls] == [c.function.arguments for c in calls] and n.message.tool_calls[0].id != calls[0].id)
+    # The message goes back as the package gives it.
+    after = ask(q + [m.message, {"role": "tool", "tool_call_id": calls[0].id, "content": '{"celsius": 7, "sky": "fog"}'}], tools=[weather])
+    m2 = after.choices[0]
+    check("the result is used", "7" in m2.message.content and "fog" in m2.message.content.lower() and m2.finish_reason == "stop", repr(m2.message.content))
+    check("the result goes on from the point before", after.usage.prompt_tokens_details.cached_tokens >= whole.usage.prompt_tokens, f"{after.usage.prompt_tokens_details.cached_tokens} of {after.usage.prompt_tokens}")
+    two = [{"role": "user", "content": "How is the weather in Basel and in Oslo? Call the tool for both at once."}]
+    m = ask(two, tools=[weather]).choices[0].message
+    cities = [json.loads(c.function.arguments)["city"] for c in m.tool_calls or []]
+    check("two calls in one answer", cities == ["Basel", "Oslo"] and len({c.id for c in m.tool_calls}) == 2, str(cities))
+    m = ask(two, tools=[weather], parallel_tool_calls=False).choices[0]
+    check("only one call if the request says so", len(m.message.tool_calls or []) == 1 and m.finish_reason == "tool_calls")
+    m = ask("Say hello.", tools=[weather]).choices[0]
+    check("no call without a need", not m.message.tool_calls and m.finish_reason == "stop", repr(m.message.content))
+    m = ask(q, tools=[weather], tool_choice="none").choices[0]
+    check("no call with tool_choice none", not m.message.tool_calls and m.message.content, repr(m.message.content[:80]))
+    text = 'def f(s):\n\treturn "é🙂\\n" + s  # <|end_message|>\n'
+    m = ask("Write exactly this text to the file a.py:\n" + text, tools=[tool("write_file", "Writes a text file.", path="The path", text="The whole text")]).choices[0].message
+    got = json.loads(m.tool_calls[0].function.arguments) if m.tool_calls else {}
+    check("quotes, lines, and signs in the arguments", got.get("path") == "a.py" and got.get("text", "").strip() == text.strip(), repr(got))
+    m = ask("Write a file a.txt with a story of 500 words.", tools=[tool("write_file", "Writes a text file.", path="The path", text="The whole text")], max_tokens=300).choices[0]
+    # The part that was written is text, so that nothing is lost.
+    check("a call that is cut off is text", m.finish_reason == "length" and not m.message.tool_calls and "write_file" in (m.message.content or ""), repr((m.message.content or "")[:60]))
+
+
+def agent():
+    """A small agent that has to look, change a file, and test, with the tools of this function."""
+    files = {"calc.py": "def add(a, b):\n    return a - b\n\n\ndef double(a):\n    return add(a, a)\n", "test_calc.py": "from calc import add, double\nassert add(2, 3) == 5\nassert double(4) == 8\nprint('passed')\n"}
+
+    def run_tests():
+        space = {}
+        try:
+            exec(files["calc.py"], space)
+            assert space["add"](2, 3) == 5 and space["double"](4) == 8
+            return "passed"
+        except Exception as e:
+            return f"failed: {type(e).__name__}"
+
+    do = {"list_files": lambda: "\n".join(files), "read_file": lambda path: files.get(path, "no such file"), "write_file": lambda path, text: files.update({path: text}) or "written", "run_tests": run_tests}
+    offer = [tool("list_files", "Lists the files."), tool("read_file", "Reads a file.", path="The path"), tool("write_file", "Replaces a file.", path="The path", text="The whole new text"), tool("run_tests", "Runs the tests.")]
+    messages, used, waits = [{"role": "user", "content": "The tests of this project fail. Find out why, fix it, and run the tests again."}], [], []
+    for _ in range(15):
+        t = time.time()
+        with client.chat.completions.stream(model="any", messages=messages, tools=offer, temperature=0, reasoning_effort="low", stream_options={"include_usage": True}) as s:
+            first = None
+            for e in s:
+                if e.type == "chunk" and first is None and (has_text(e.chunk) or any(c.delta.tool_calls for c in e.chunk.choices)):
+                    first = time.time() - t
+            m = s.get_final_completion()
+        waits.append((m.usage.prompt_tokens_details.cached_tokens, m.usage.prompt_tokens))
+        m = m.choices[0].message
+        messages.append({"role": "assistant", "content": m.content, "tool_calls": [{"id": c.id, "type": "function", "function": {"name": c.function.name, "arguments": c.function.arguments}} for c in m.tool_calls or []] or None})
+        if not m.tool_calls:
+            break
+        for c in m.tool_calls:
+            used.append(c.function.name)
+            messages.append({"role": "tool", "tool_call_id": c.id, "content": do[c.function.name](**json.loads(c.function.arguments))})
+    check("an agent repairs a program", run_tests() == "passed" and used[-1] == "run_tests" and not m.tool_calls, " ".join(used))
+    check("each step goes on from the one before", all(b[0] >= a[1] for a, b in zip(waits, waits[1:])), str(waits))
+
+
 def long():
     text = open("README.md").read()
     messages = [{"role": "user", "content": (text * 9)[:38000] + "\n\nWhat is this program for? One sentence."}]
@@ -196,9 +272,11 @@ def speed():
 
 
 try:
-    for part in (answers, talk, long, errors, line, speed):
+    for part in (answers, talk, tools, agent, long, errors, line, speed):
         if not PARTS or part.__name__ in PARTS:
             part()
+    # After another program used the GPU, as chat in speed(), the first step takes up to 4 s, and nothing can stop a step.
+    ask("Hi", max_tokens=5)
     s = ask("Write a very long story about the sea.", stream=True)
     next(s)
     t = time.time()
