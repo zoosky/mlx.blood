@@ -83,6 +83,14 @@ work/ref/bin/python check/unicode.py src/unicode.blood
 work/ref/bin/python check/fuzz_tokens.py $M 0 work    # random texts, 10 seconds. Other seeds make other texts
 ```
 
+## The terminal
+
+`terminal.py` holds two conversations on a pseudo terminal, with Ctrl-C at the prompt, in the thinking, in the answer, and while a long text is read. It judges nothing. Read what it prints: the answers must be Pontifex, the number where the counting stopped, and Marwick.
+
+```sh
+python3 check/terminal.py ./mlx-blood $M
+```
+
 ## GPU time
 
 `gpu_time.m` records the GPU times of every Metal command buffer and the functions in it. It needs no Xcode. The first run shows how long the GPU is busy per token. The second one puts every function into a buffer of its own, which is slower but gives a time for each. Dependent functions do not overlap there, so their sum is a little larger.

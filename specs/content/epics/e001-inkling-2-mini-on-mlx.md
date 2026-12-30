@@ -10,7 +10,7 @@ related: ["f001", "f002", "f003", "f004", "f005", "f006", "f007"]
 
 ## Problem
 
-Inkling 2 Mini runs in llama.blood only on NVIDIA GPUs. mlx.blood runs it on a Mac, one question per call, at about 45 tokens per second.
+Inkling 2 Mini runs in llama.blood only on NVIDIA GPUs. mlx.blood runs it on a Mac at about 45 tokens per second.
 
 ## Target
 
@@ -25,7 +25,7 @@ Inkling 2 Mini runs in llama.blood only on NVIDIA GPUs. mlx.blood runs it on a M
 | F003 | Checks that run without the 50 GB reference, so that later changes are safe. Done |
 | F004 | Speed. Done |
 | F005 | Contexts beyond 8,192 tokens. Done |
-| F006 | Conversations, with the model loaded once |
+| F006 | Conversations, with the model loaded once. Done |
 | F007 | Sampling |
 
 F003 comes before F004, because work on speed changes the code that the checks protect.

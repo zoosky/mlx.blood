@@ -2,7 +2,7 @@
 
 Runs Inkling 2 Mini on Apple Silicon. The model is written in [Blood](https://github.com/anomalyco/blood) as array operations, and [MLX](https://github.com/ml-explore/mlx) runs them on the GPU through its C API.
 
-It is an early version: it answers one question per call, always with the most likely token. It has no conversations, server, or sampling.
+It is an early version: it always takes the most likely token, and it has no server.
 
 ## Build
 
@@ -23,7 +23,8 @@ blood test            # needs the GPU, but no model
 `M` is the snapshot directory of `thinkingmachines/Inkling-2-Mini` in the Hugging Face cache.
 
 ```sh
-./mlx-blood chat $M "Name three rivers in India."
+./mlx-blood chat $M                                  # a conversation
+./mlx-blood chat $M "Name three rivers in India."    # one question
 ./mlx-blood chat $M - --system "Answer in French." < question.txt
 ```
 
@@ -35,7 +36,9 @@ The answer goes to stdout as it is made. The model thinks first, and that goes t
 | `--system TEXT` | Instructions that come before the question |
 | `--effort NAME` | How much the model thinks: `none` (the default), `minimal`, `low`, `medium`, `high`, `xhigh`, or `max` |
 
-Question and answer have at most 128,000 tokens together. Reading that many takes over 9 minutes, and 32,000 take 47 seconds. All commands are listed at the top of `src/main.blood`.
+In a conversation, every line is a question, and the model sees the questions and answers before it. Ctrl-C stops an answer, and Ctrl-D ends the conversation. A line on a terminal has at most 1,023 bytes, which is a limit of macOS: it takes no more, not even Enter, until some of the line is deleted. From a pipe, lines can be longer.
+
+A question, its answer, and what came before have at most 128,000 tokens together. Reading that many takes over 9 minutes, and 32,000 take 47 seconds. All commands are listed at the top of `src/main.blood`.
 
 ## Source
 

@@ -54,5 +54,5 @@ The split into words needs to know what a letter is. llama.blood has tables of U
 
 ## Left for later
 
-- Sampling, see [F007](/features/f007-sampling), and conversations, see [F006](/features/f006-conversations).
+- Sampling, see [F007](/features/f007-sampling).
 - Tools and images.

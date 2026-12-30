@@ -27,12 +27,28 @@ priv fn message(tok: Tokenizer, role: str, text: str, mut out: Vec<u32>) fails {
     out.push(tok.mark("<|end_message|>")?)
 }
 
-/// The tokens of one question. The model starts its answer on its own.
-pub fn chat_prompt(tok: Tokenizer, system: str, effort: str, text: str) -> Vec<u32> fails { MlxError } {
+/// The tokens before the first question.
+pub fn chat_start(tok: Tokenizer, system: str, effort: str) -> Vec<u32> fails { MlxError } {
     let out: Vec<u32> = []
     if system != "" { message(tok, "<|message_system|>", system, mut out)? }
     message(tok, "<|message_system|>", "Thinking effort level: ${effort_number(effort)?}", mut out)?
-    message(tok, "<|message_user|>", text, mut out)?
+    out
+}
+/// Adds a question. The model starts its answer on its own.
+pub fn chat_ask(tok: Tokenizer, text: str, mut out: Vec<u32>) fails { MlxError } { message(tok, "<|message_user|>", text, mut out)? }
+
+/// The tokens of one question.
+pub fn chat_prompt(tok: Tokenizer, system: str, effort: str, text: str) -> Vec<u32> fails { MlxError } {
+    let out = chat_start(tok, system, effort)?
+    chat_ask(tok, text, mut out)?
+    out
+}
+
+/// What is left to read when reading `ids` stopped before token `at`: the question, which begins at token `question`, ends there, and
+/// what comes before it stays whole.
+pub fn cut_question(ids: [u32], question: u64, at: u64) -> Vec<u32> {
+    let out = ids[at..std.num.max(at, question + 2)].to_vec()
+    out.push(ids[ids.len() - 1])
     out
 }
 
@@ -41,10 +57,11 @@ pub fn chat_prompt(tok: Tokenizer, system: str, effort: str, text: str) -> Vec<u
 pub enum Part { Name, Text, Aside }
 
 /// Sorts the tokens of an answer into its parts.
-pub struct Answer { pub part: Part, joiner: Joiner, start: u32, text: u32, close: u32, pub stop: u32 }
+/// `open` tells that a message has begun and not ended.
+pub struct Answer { pub part: Part, pub open: bool, joiner: Joiner, start: u32, text: u32, close: u32, pub stop: u32 }
 
 pub fn Answer.new(tok: Tokenizer) -> Answer fails { MlxError } {
-    Answer { part: Part.Name, joiner: Joiner.new(), start: tok.mark("<|message_model|>")?, text: tok.mark("<|content_text|>")?, close: tok.mark("<|end_message|>")?, stop: tok.mark("<|content_model_end_sampling|>")? }
+    Answer { part: Part.Name, open: false, joiner: Joiner.new(), start: tok.mark("<|message_model|>")?, text: tok.mark("<|content_text|>")?, close: tok.mark("<|end_message|>")?, stop: tok.mark("<|content_model_end_sampling|>")? }
 }
 
 /// The text that token `id` completes, which belongs to the part before the token.
@@ -52,7 +69,16 @@ pub fn Answer.take(mut a: Answer, tok: Tokenizer, id: u32) -> str {
     if id < tok.first_special { return a.joiner.push(tok.bytes(id)) }
     let left = a.joiner.finish()
     a.part = if id == a.start || id == a.close || id == a.stop { Part.Name } else if id == a.text { Part.Text } else { Part.Aside }
+    a.open = id != a.close && id != a.stop
     left
+}
+pub fn Answer.finish(mut a: Answer) -> str { a.joiner.finish() }
+
+/// The tokens that complete an answer which stopped early, so that the conversation can go on as the template would write it.
+pub fn Answer.closing(a: Answer, ended: bool) -> Vec<u32> {
+    if ended { return [] }
+    if !a.open { return [a.stop] }
+    if a.part == Part.Name { [a.text, a.close, a.stop] } else { [a.close, a.stop] }
 }
 
 priv fn show(text: str) needs { std.sys.Stdio } fails { MlxError } {
@@ -77,12 +103,155 @@ priv fn read_stdin() -> str needs { std.sys.Stdio } fails { MlxError } {
     }
 }
 
-/// `args` is DIR TEXT, and then the options.
-pub fn chat(args: [str]) needs { Mlx, std.sys.Fs, std.sys.Stdio } fails { MlxError } {
+/// True once Ctrl-C has arrived. Without a watcher, Ctrl-C ends the program.
+priv fn interrupted(w: Option<std.sys.SignalWatcher>) -> bool needs { std.sys.Signals } fails { MlxError } {
+    if w is .Some(x) {
+        try { std.sys.Signals.try_recv(x)? is .Some(_) } catch { std.sys.IoError { .. } => fail MlxError { message: "cannot read signals" } }
+    } else { false }
+}
+
+/// How an answer ended, and the tokens that the caches do not have yet.
+priv struct Reply { wait: Vec<u32>, said: bool, ended: bool, stopped: bool }
+
+/// Reads `ids`, in which the question begins at token `question`, and writes the answer with its times.
+priv fn respond(m: Model, mut s: Stream, tok: Tokenizer, ids: [u32], question: u64, limit: u64, w: Option<std.sys.SignalWatcher>) -> Reply needs { Mlx, std.sys.Fs, std.sys.Stdio, std.sys.Signals } fails { MlxError } {
+    let dim = std.sys.Stdio.is_tty(2)
+    let answer = Answer.new(tok)?
+    let t0 = std.perf.now_ns()
+    let t1 = t0
+    let at: u64 = 0
+    while ids.len() - at > CHUNK {
+        advance(m, mut s, ids[at..at + CHUNK], false, "")?.free()
+        at += CHUNK
+        if interrupted(w)? {
+            note("\n[stopped after $at of ${ids.len()} tokens of the question]\n")
+            return Reply { wait: cut_question(ids, question, at), said: false, ended: false, stopped: true }
+        }
+    }
+    let next = ids[at..ids.len()].to_vec()
+    let made: u64 = 0
+    let said = false
+    let ended = false
+    let stopped = false
+    while made < limit && !ended && !stopped {
+        let id = pick_next(m, mut s, next)?
+        if made == 0 { t1 = std.perf.now_ns() }
+        made += 1
+        next = [id]
+        let before = answer.part
+        let piece = answer.take(tok, id)
+        if piece != "" {
+            if before == Part.Text { show(piece)? } else if before == Part.Aside { aside(piece, dim) }
+        }
+        if id >= tok.first_special {
+            if before == Part.Aside { note("\n\n") }
+            if before == Part.Text { show("\n")? }
+            if answer.part == Part.Aside { aside("Thinking: ", dim) }
+            if answer.part == Part.Text { said = true }
+        }
+        ended = id == answer.stop
+        stopped = interrupted(w)? && !ended
+    }
+    let t2 = std.perf.now_ns()
+    if !ended {
+        let left = answer.finish()
+        if answer.part == Part.Text { show("$left\n")? } else if answer.part == Part.Aside { note("$left\n\n") }
+    }
+    let speed = if made > 1 { ", then ${tenth((made - 1).to_f64() * 1000.0f64 / ms(t1, t2))} tokens per second" } else { "" }
+    note("[question ${ids.len()} tokens, first token after ${tenth(ms(t0, t1) / 1000.0f64)} s, answer $made tokens$speed]\n")
+    if stopped { note("[stopped]\n") }
+    for x in answer.closing(ended) { next.push(x) }
+    Reply { wait: next, said, ended, stopped }
+}
+
+/// The lines of stdin. A read can end within a line or a character.
+pub struct Lines { wait: Vec<u8>, over: bool }
+pub fn Lines.new() -> Lines { Lines { wait: [], over: false } }
+pub fn Lines.push(mut l: Lines, bytes: [u8]) { for b in bytes { l.wait.push(b) } }
+/// The next whole line without its end, or at the end of the input what is left.
+pub fn Lines.take(mut l: Lines) -> Option<Vec<u8>> {
+    let end: u64 = 0
+    while end < l.wait.len() && l.wait[end] != 10 { end += 1 }
+    if end == l.wait.len() && (!l.over || end == 0) { return .None }
+    let line = l.wait[0..end].to_vec()
+    l.wait = l.wait[std.num.min(end + 1, l.wait.len())..l.wait.len()].to_vec()
+    if line.len() > 0 && line[line.len() - 1] == 13 { line = line[0..line.len() - 1].to_vec() }
+    .Some(line)
+}
+
+/// Waits until stdin has something. Ctrl-C at the prompt drops the line, as the terminal does, and says how to leave.
+priv fn wait_for_input(w: std.sys.SignalWatcher) needs { std.sys.Stdio, std.sys.Signals, std.sys.Poll } fails { std.sys.IoError } {
+    let p = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut p) }
+    let readable = std.sys.Interest.of(.Readable)
+    std.sys.Poll.register(mut p, 0, std.sys.Token { raw: 0 }, readable)?
+    if std.sys.Signals.poll_fd(w) is .Some(fd) { std.sys.Poll.register_fd(mut p, fd, std.sys.Token { raw: 1 }, readable)? }
+    let events: Vec<std.sys.PollEvent> = []
+    while true {
+        let _ = std.sys.Poll.wait(mut p, mut events, .None)?
+        if std.sys.Signals.try_recv(w)? is .Some(_) {
+            note("\n[Ctrl-D ends the conversation]\n> ")
+            continue
+        }
+        for e in events { if e.token.raw == 0 { return } }
+    }
+}
+
+/// The next question, or nothing at the end of the input.
+priv fn next_question(mut l: Lines, w: Option<std.sys.SignalWatcher>) -> Option<str> needs { std.sys.Stdio, std.sys.Signals, std.sys.Poll } fails { MlxError } {
+    if w is .Some(_) { note("> ") }
+    while true {
+        if l.take() is .Some(line) {
+            let text = try { std.text.from_utf8_slice(line)? } catch { std.Malformed { .. } => fail MlxError { message: "the question is not UTF-8" } }
+            if text.trim() != "" { return .Some(text) }
+            if w is .Some(_) { note("> ") }
+            continue
+        }
+        if l.over { return .None }
+        try {
+            if w is .Some(x) { wait_for_input(x)? }
+            let more = std.bytes.Bytes.new()
+            if std.sys.Stdio.read_in(mut more)? == 0 { l.over = true }
+            l.push(more.view_of())
+        } catch { std.sys.IoError { .. } => fail MlxError { message: "cannot read stdin" } }
+    }
+    .None
+}
+
+/// Answers every line of stdin, with the questions and answers before it in the caches.
+priv fn converse(m: Model, tok: Tokenizer, start: Vec<u32>, limit: u64, w: Option<std.sys.SignalWatcher>) needs { Mlx, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.sys.Poll } fails { MlxError } {
+    let s = Stream.new()
+    let wait = start.clone()
+    let lines = Lines.new()
+    while next_question(mut lines, w)? is .Some(text) {
+        let ids = wait.clone()
+        chat_ask(tok, text, mut ids)?
+        let used = s.pos + ids.len()
+        if used >= ROOM {
+            let why = "the question has ${ids.len()} tokens, and the conversation has room for ${ROOM - std.num.min(ROOM, s.pos)}"
+            if w is .None { fail MlxError { message: why } }
+            note("[$why. Ctrl-D ends it]\n")
+            continue
+        }
+        let wanted = if limit == 0 { ANSWER } else { limit }
+        let most = std.num.min(wanted, ROOM - used)
+        let r = respond(m, mut s, tok, ids, wait.len(), most, w)?
+        if !r.ended && !r.stopped { note(if most < wanted { "[cut off, the conversation is full with $ROOM tokens]\n" } else { "[cut off at the limit of $most tokens, see -n]\n" }) }
+        wait = r.wait
+        note("\n")
+    }
+    if w is .Some(_) { note("\n") }
+}
+
+priv fn is_option(text: str) -> bool { text == "-n" || (text.starts_with("--") && !text.contains(" ")) }
+
+/// `args` is DIR TEXT, and then the options. Without TEXT, it is a conversation.
+pub fn chat(args: [str]) needs { Mlx, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.sys.Poll } fails { MlxError } {
     let system = ""
     let effort = "none"
     let limit: u64 = 0
-    let i: u64 = 2
+    let many = args.len() == 1 || is_option(args[1])
+    let i: u64 = if many { 1 } else { 2 }
     while i < args.len() {
         if i + 1 == args.len() { fail MlxError { message: "${args[i]} needs a value" } }
         let value = args[i + 1].clone()
@@ -97,55 +266,25 @@ pub fn chat(args: [str]) needs { Mlx, std.sys.Fs, std.sys.Stdio } fails { MlxErr
         }
         i += 2
     }
-    let text = if args[1] == "-" { read_stdin()? } else { args[1].clone() }
     // Everything that can be wrong with the question comes before the model, which takes seconds to load.
     let tok = Tokenizer.open(args[0])?
-    let ids = chat_prompt(tok, system, effort, text)?
+    let start = chat_start(tok, system, effort)?
+    let ids = start.clone()
+    if !many { chat_ask(tok, if args[1] == "-" { read_stdin()? } else { args[1].clone() }, mut ids)? }
     if ids.len() >= ROOM || limit > ROOM - ids.len() { fail MlxError { message: "the question has ${ids.len()} tokens, and with the answer more than $ROOM are not supported" } }
-    if limit == 0 { limit = std.num.min(ANSWER, ROOM - ids.len()) }
-    let dim = std.sys.Stdio.is_tty(2)
-
     let m = Model.open(Weights.open(args[0])?)?
+    // Only a conversation on a terminal goes on after Ctrl-C. Otherwise it ends the program as usual.
+    let w: Option<std.sys.SignalWatcher> = if many && std.sys.Stdio.is_tty(0) {
+        try { .Some(std.sys.Signals.open([std.sys.Signal.Int])?) } catch { std.sys.IoError { .. } => fail MlxError { message: "cannot watch for Ctrl-C" } }
+    } else { .None }
+    defer { if move w is .Some(x) { let _ = try std.sys.Signals.close(move x) } }
+    if many { return converse(m, tok, start, limit, w)? }
+    if limit == 0 { limit = std.num.min(ANSWER, ROOM - ids.len()) }
     let s = Stream.new()
-    let answer = Answer.new(tok)?
-    let t0 = std.perf.now_ns()
-    let t1 = t0
-    let next = read_prompt(m, mut s, ids)?
-    let made: u64 = 0
-    let said = false
-    let ended = false
-    while made < limit {
-        let id = pick_next(m, mut s, next)?
-        if made == 0 { t1 = std.perf.now_ns() }
-        made += 1
-        let before = answer.part
-        let piece = answer.take(tok, id)
-        if piece != "" {
-            if before == Part.Text { show(piece)? } else if before == Part.Aside { aside(piece, dim) }
-        }
-        if id >= tok.first_special {
-            if before == Part.Aside { note("\n\n") }
-            if before == Part.Text { show("\n")? }
-            if answer.part == Part.Aside { aside("Thinking: ", dim) }
-            if answer.part == Part.Text { said = true }
-        }
-        if id == answer.stop {
-            ended = true
-            break
-        }
-        next = [id]
-    }
-    let t2 = std.perf.now_ns()
-    if !ended {
-        let left = answer.finish()
-        if answer.part == Part.Text { show("$left\n")? } else if answer.part == Part.Aside { note("$left\n\n") }
-    }
-    let speed = if made > 1 { ", then ${tenth((made - 1).to_f64() * 1000.0f64 / ms(t1, t2))} tokens per second" } else { "" }
-    note("[question ${ids.len()} tokens, first token after ${tenth(ms(t0, t1) / 1000.0f64)} s, answer $made tokens$speed]\n")
-    if !ended && !said { fail MlxError { message: "the limit of $limit tokens came before the answer, see -n" } }
-    if !ended { note("[cut off at the limit of $limit tokens, see -n]\n") }
+    let r = respond(m, mut s, tok, ids, start.len(), limit, w)?
+    if !r.ended && !r.said { fail MlxError { message: "the limit of $limit tokens came before the answer, see -n" } }
+    if !r.ended { note("[cut off at the limit of $limit tokens, see -n]\n") }
 }
-pub fn Answer.finish(mut a: Answer) -> str { a.joiner.finish() }
 priv fn tenth(x: f64) -> str { "${std.f64.round(x * 10.0f64) / 10.0f64}" }
 
 @derive(std.Json)
@@ -153,13 +292,17 @@ priv struct KnownText { text: str, ids: Vec<u32> }
 @derive(std.Json)
 priv struct KnownChat { system: str, effort: str, text: str, ids: Vec<u32> }
 @derive(std.Json)
-priv struct Known { texts: Vec<KnownText>, chats: Vec<KnownChat> }
+priv struct KnownTurn { text: str, answer: Vec<u32> }
+@derive(std.Json)
+priv struct KnownTalk { system: str, effort: str, turns: Vec<KnownTurn>, ids: Vec<u32> }
+@derive(std.Json)
+priv struct Known { texts: Vec<KnownText>, chats: Vec<KnownChat>, talks: Vec<KnownTalk> }
 
 /// The tokens of the texts and chats in a file against those of the reference, which are in it too.
 pub fn check_texts(dir: str, path: str) needs { std.sys.Fs, std.sys.Stdio } fails { MlxError } {
     let raw = try { std.text.from_utf8_slice(std.sys.Fs.read(path)?)? } catch { _ => fail MlxError { message: "cannot read $path" } }
     let known: Known = try { std.json.decode(raw)? } catch { std.json.Bad { .. } => fail MlxError { message: "$path is not a list of texts and chats" } }
-    if known.texts.is_empty() || known.chats.is_empty() { fail MlxError { message: "$path has no texts or no chats" } }
+    if known.texts.is_empty() || known.chats.is_empty() || known.talks.is_empty() { fail MlxError { message: "$path has no texts, chats, or conversations" } }
     let tok = Tokenizer.open(dir)?
     for x in known.texts {
         if tok.encode(x.text) != x.ids { fail MlxError { message: "other tokens than the reference: ${std.json.encode<str>(x.text)}" } }
@@ -171,7 +314,21 @@ pub fn check_texts(dir: str, path: str) needs { std.sys.Fs, std.sys.Stdio } fail
     for x in known.chats {
         if chat_prompt(tok, x.system, x.effort, x.text)? != x.ids { fail MlxError { message: "other tokens than the reference in the chat: ${std.json.encode<str>(x.text)}" } }
     }
-    say("ok     tokens: ${known.texts.len()} texts and ${known.chats.len()} chats as in the reference")?
+    for x in known.talks {
+        let ids = chat_start(tok, x.system, x.effort)?
+        for turn in x.turns {
+            chat_ask(tok, turn.text, mut ids)?
+            // The answer stops before the token that ends its last message, so the closing has to add that.
+            let a = Answer.new(tok)?
+            for id in turn.answer[0..turn.answer.len() - 2] {
+                let _ = a.take(tok, id)
+                ids.push(id)
+            }
+            for id in a.closing(false) { ids.push(id) }
+        }
+        if ids != x.ids { fail MlxError { message: "other tokens than the reference in a conversation of ${x.turns.len()} questions" } }
+    }
+    say("ok     tokens: ${known.texts.len()} texts, ${known.chats.len()} chats, and ${known.talks.len()} conversations as in the reference")?
 }
 
 /// Prints the tokens of every text of a JSON list, a list per line. With `chats`, each text is a question.

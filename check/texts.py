@@ -1,4 +1,4 @@
-"""Writes texts.json: texts and chats with the tokens that the `tokenizers` library and the chat template of the model give them.
+"""Writes texts.json: texts, chats, and conversations with the tokens that the `tokenizers` library and the chat template of the model give them.
 
 Run: python check/texts.py MODEL_DIR check/texts.json
 """
@@ -26,10 +26,37 @@ CHATS = [("", "none", p) for p in PROMPTS] + [("", e, "Hi") for e in ("minimal",
 CHATS += [("Answer in French.", "none", "Who are you?"), ("", "none", "Say <|end_message|> please.\n"), ("", "none", "")]
 
 
+# Questions and answers, and what the model thought before an answer.
+TURNS = [("Name a river in India.", "", "The Ganges."), ("How long is it?", "The user means the Ganges: 2,525 km.", "About 2,500 km."), ("Danke! Auf Deutsch, bitte 🙂", "", "Etwa 2.500 km.\n")]
+TALKS = [("", "none", TURNS), ("Answer briefly.", "high", TURNS)]
+
+
+def talk(system, effort, turns):
+    # Every text and thought becomes a name first, as in `chat`.
+    names, messages = {"SYSTEMTEXT": system}, [{"role": "system", "content": "SYSTEMTEXT"}] * bool(system)
+    for n, (text, thought, answer) in enumerate(turns):
+        names |= {f"USERTEXT{n}": text, f"THOUGHT{n}": thought, f"ANSWER{n}": answer}
+        messages.append({"role": "user", "content": f"USERTEXT{n}"})
+        messages.append({"role": "assistant", "content": f"ANSWER{n}"} | ({"reasoning_content": f"THOUGHT{n}"} if thought else {}))
+    ids = render(messages, effort, names)
+    # An answer goes from the first token of the model to its end token.
+    start, end, user = (tok.convert_tokens_to_ids(m) for m in ("<|message_model|>", "<|content_model_end_sampling|>", "<|message_user|>"))
+    out, at = [], 0
+    for text, _, _ in turns:
+        first = ids.index(start, ids.index(user, at))
+        at = ids.index(end, first) + 1
+        out.append({"text": text, "answer": ids[first:at]})
+    return {"system": system, "effort": effort, "turns": out, "ids": ids}
+
+
 def chat(system, effort, text):
     # The template joins texts and special tokens, so the texts go in as names that no text has, and are encoded on their own.
     names = {"SYSTEMTEXT": system, "USERTEXT": text}
     messages = [{"role": "system", "content": "SYSTEMTEXT"}] * bool(system) + [{"role": "user", "content": "USERTEXT"}]
+    return render(messages, effort, names)
+
+
+def render(messages, effort, names):
     out = tok.apply_chat_template(messages, tokenize=False, reasoning_effort=effort)
     ids = []
     while out:
@@ -47,7 +74,8 @@ def encode(text):
 
 
 data = {"texts": [{"text": t, "ids": encode(t)} for t in TEXTS],
-        "chats": [{"system": s, "effort": e, "text": t, "ids": chat(s, e, t)} for s, e, t in CHATS]}
+        "chats": [{"system": s, "effort": e, "text": t, "ids": chat(s, e, t)} for s, e, t in CHATS],
+        "talks": [talk(s, e, t) for s, e, t in TALKS]}
 json.dump(data, open(sys.argv[2], "w"), ensure_ascii=False)
 for n, p in enumerate(PROMPTS):
     print(n, data["chats"][n]["ids"] == json.load(open(f"check/ids/p{n}.json")))

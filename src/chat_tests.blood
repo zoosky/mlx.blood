@@ -79,3 +79,49 @@ test "only the text of an answer is the answer" {
     assert a.part == Part.Name
     assert aside == "h\u{FFFD}"
 }
+
+test "an answer that stops early is closed as the template closes it" {
+    let tok = marks_only()
+    // After: nothing, the start, the kind of the text, some text, the end of that message, the start of the next one with a name.
+    let cases: Vec<(Vec<u32>, Vec<u32>)> = [
+        ([], [262]),
+        ([257], [259, 261, 262]),
+        ([257, 259], [261, 262]),
+        ([257, 259, 65, 0xC3], [261, 262]),
+        ([257, 260, 65], [261, 262]),
+        ([257, 260, 65, 261], [262]),
+        ([257, 260, 65, 261, 257, 110], [259, 261, 262]),
+    ]
+    for c in cases {
+        let a = Answer.new(tok)?
+        for id in c.0 { let _ = a.take(tok, id) }
+        assert a.closing(false) == c.1
+        assert a.closing(true).is_empty()
+    }
+}
+
+test "a question that is read in part ends where the reading stopped" {
+    // Two tokens before the question, which has its 2 marks, 3 tokens of text, and its end.
+    let ids: Vec<u32> = [1, 2, 10, 11, 21, 22, 23, 12]
+    assert cut_question(ids, 2, 5) == [12]
+    assert cut_question(ids, 2, 7) == [12]
+    assert cut_question(ids, 2, 4) == [12]
+    // Within or before the marks they still come, but no text.
+    assert cut_question(ids, 2, 3) == [11, 12]
+    assert cut_question(ids, 2, 1) == [2, 10, 11, 12]
+}
+
+test "lines come whole, however the input is cut" {
+    let l = Lines.new()
+    assert l.take() is .None
+    l.push([97u8, 98])
+    assert l.take() is .None
+    l.push([99u8, 13, 10, 10, 0xC3])
+    assert l.take() == .Some([97u8, 98, 99])
+    assert l.take() == .Some([])
+    assert l.take() is .None
+    l.push([0xA4u8])
+    l.over = true
+    assert l.take() == .Some([0xC3u8, 0xA4])
+    assert l.take() is .None
+}
