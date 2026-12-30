@@ -2,6 +2,7 @@
 
 Run: python check/server.py MODEL_DIR [PART...], in the directory of the repository. Without a PART, all of them run.
 """
+import ast
 import json
 import re
 import signal
@@ -149,14 +150,26 @@ def tools():
     check("a call that is cut off is text", m.finish_reason == "length" and not m.message.tool_calls and "write_file" in (m.message.content or ""), repr((m.message.content or "")[:60]))
 
 
+def run_sums(text):
+    """The functions in `text`, which the model wrote. Only sums of names and numbers and calls of these functions can run."""
+    tree = ast.parse(text)
+    fine = (ast.Module, ast.FunctionDef, ast.arguments, ast.arg, ast.Return, ast.Expr, ast.Constant, ast.Name, ast.Load, ast.BinOp, ast.Add, ast.Sub, ast.Call)
+    own = {n.name for n in tree.body if isinstance(n, ast.FunctionDef)}
+    for n in ast.walk(tree):
+        if not isinstance(n, fine) or isinstance(n, ast.Call) and not (isinstance(n.func, ast.Name) and n.func.id in own):
+            raise ValueError(f"{type(n).__name__} is not allowed here")
+    space = {"__builtins__": {}}
+    exec(compile(tree, "calc.py", "exec"), space)
+    return space
+
+
 def agent():
     """A small agent that has to look, change a file, and test, with the tools of this function."""
     files = {"calc.py": "def add(a, b):\n    return a - b\n\n\ndef double(a):\n    return add(a, a)\n", "test_calc.py": "from calc import add, double\nassert add(2, 3) == 5\nassert double(4) == 8\nprint('passed')\n"}
 
     def run_tests():
-        space = {}
         try:
-            exec(files["calc.py"], space)
+            space = run_sums(files["calc.py"])
             assert space["add"](2, 3) == 5 and space["double"](4) == 8
             return "passed"
         except Exception as e:
