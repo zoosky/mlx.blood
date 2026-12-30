@@ -60,7 +60,7 @@ Both servers at once take about 47 GB, so one of them should be stopped.
 
 - `messages` with the roles `system`, `developer`, `user`, `assistant`, and `tool`, with text only. Images get an error with status 400, and are not left out in silence.
 - `tools`, and `tool_choice` with `auto` or `none`. Forcing a call would need a limit on which tokens can be drawn, so `required` and a named tool get an error.
-- `stream`, `stream_options.include_usage`, `max_tokens` and `max_completion_tokens`, `temperature`, `top_p`, `seed`, `stop`, and `reasoning_effort`. Without the last one, the model thinks with 0.9, as in its own template.
+- `stream`, `stream_options.include_usage`, `max_tokens` and `max_completion_tokens`, `temperature`, `top_p`, `seed`, `stop`, and `reasoning_effort`. Without the last one, the default of the server counts, which is `none` unless `mlx-blood-server --effort NAME` sets another.
 - `n` above 1, `logprobs`, and `response_format` other than text get an error.
 
 The thinking comes in the field `reasoning_content`, never in `content`. OpenAI has no such field. The name is that of llama.cpp and of the chat template of the model. Ollama calls it `reasoning`.
@@ -102,7 +102,7 @@ Made on 2026-12-30:
 
 1. The server is built, though Ollama serves the model too.
 2. Tool calls are part of this feature.
-3. Without `reasoning_effort` in the request, the model thinks with 0.9. `chat` keeps `none`.
+3. How much the model thinks is `none` by default, as in `chat`. `--effort` changes the default when the server starts, and `reasoning_effort` changes it for one request.
 4. The thinking is in `reasoning_content`.
 
 ## Risks
