@@ -1,0 +1,9 @@
+namespace mlx
+
+test "two lists agree up to their first difference" {
+    assert agreeing([], []) == 0
+    assert agreeing([1u32, 2], []) == 0
+    assert agreeing([1u32, 2], [1, 2, 3]) == 2
+    assert agreeing([1u32, 2, 3], [1, 2]) == 2
+    assert agreeing([1u32, 9, 3], [1, 2, 3]) == 1
+}

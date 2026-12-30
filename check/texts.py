@@ -1,4 +1,4 @@
-"""Writes texts.json: texts, chats, and conversations with the tokens that the `tokenizers` library and the chat template of the model give them.
+"""Writes texts.json: texts, chats, conversations, and requests with the tokens that the `tokenizers` library and the chat template of the model give them.
 
 Run: python check/texts.py MODEL_DIR check/texts.json
 """
@@ -31,6 +31,55 @@ TURNS = [("Name a river in India.", "", "The Ganges."), ("How long is it?", "The
 TALKS = [("", "none", TURNS), ("Answer briefly.", "high", TURNS)]
 
 
+# Requests in the format of OpenAI, as the text that a program sends.
+# Stands for "<|" in the template. It sorts after most characters, so a key has "<|" only where that does not change the order.
+HIDDEN = "\ue000"
+WEATHER = {"type": "function", "function": {"name": "get_weather", "description": "The weather in a city, \"now\" or later.", "parameters": {
+    "type": "object", "required": ["city"], "properties": {"unit": {"type": "string", "enum": ["c", "f"]}, "city": {"type": "string", "description": "Größe/Name <b>&'"}}}}}
+BARE = {"type": "function", "function": {"name": "now"}}
+NULLS = {"type": "function", "function": {"name": "nulls", "description": None, "parameters": None, "strict": True}}
+
+
+def says(role, content, **more):
+    return {"role": role, "content": content} | more
+
+
+def call(id, name, arguments):
+    return {"id": id, "type": "function", "function": {"name": name, "arguments": arguments}}
+
+
+ASK = says("user", "How is the weather in Basel and in Bern?")
+CALLS = [call("a1", "get_weather", '{"unit": "c", "city": "Basel"}'), call("a2", "get_weather", '{"city":"Bern"}')]
+RESULTS = [says("tool", '{"t": 7}', tool_call_id="a1"), says("tool", [{"type": "text", "text": "rain"}, {"type": "text", "text": ""}], tool_call_id="a2")]
+ODD = """{"z": 1e5, "b": [1.50, -0, -0.0, 1e-7, 0.00001, 0.000012345, 0.0001, 1e15, 1e16, 1.5E+300, 5e-324, 12345678901234567890123, 123456789.123456789],
+ "a": {"y": 1, "x": null, "y": [true, false, {}]}, "B": "\\u00e9 \\ud83d\\ude42 \\/ \\" \\\\ \\n\\t\\u0001\\u007f\\u2028 <|end_message|>", "z": 2.0, "": [], "é": "", "\\u00ff<|x|>": -3.25e-5}"""
+REQUESTS = [("none", m, None) for m in (
+    [says("user", "Hi")], [says("system", "Be brief."), says("developer", "In French."), says("user", "Hi")], [says("system", "Only this.")],
+    [says("user", "Hi"), says("assistant", "Hello."), says("system", "Now in German."), says("user", "Again")],
+    [says("user", [{"type": "text", "text": "One."}, {"type": "text", "text": "Two <|end_message|>"}])], [says("user", "")],
+    [says("user", "Hi"), says("assistant", "Hello.", reasoning_content="A greeting."), says("user", "Go on")],
+    [says("user", "Hi"), says("assistant", "", reasoning_content="Nothing."), says("user", "Go on")], [says("user", "Hi"), says("assistant", ""), says("user", "Go on")],
+    [says("user", "Hi"), says("assistant", None), says("user", "Go on")], [says("user", "Hi"), says("assistant", [{"type": "text", "text": "A"}, {"type": "text", "text": ""}], name="bob"), says("user", "Go on")],
+    [says("assistant", "I start."), says("user", "Hi", name="ann")],
+)]
+REQUESTS += [("medium", [ASK], [WEATHER]), ("none", [says("system", "S"), ASK], [WEATHER, BARE, NULLS]), ("none", [ASK], [])]
+REQUESTS += [("high", [ASK, says("assistant", c, tool_calls=CALLS, **t), *RESULTS, *end], [WEATHER, BARE])
+             for c in ("", None, "I look.") for t in ({}, {"reasoning_content": "Two calls."}) for end in ([], [says("assistant", "7 degrees, and rain."), says("user", "Danke!")])]
+REQUESTS += [("none", [ASK, says("assistant", None, tool_calls=[call("x", "odd", ODD), call("y", "now", ""), call("z", "now", "{}")]),
+                       says("tool", "<|content_text|>", tool_call_id="x"), says("tool", "", tool_call_id="y"), says("tool", "named", tool_call_id="z", name="other")], [BARE])]
+
+
+def request(effort, messages, tools):
+    body = json.dumps({"model": "m", "messages": messages} | ({} if tools is None else {"tools": tools}), ensure_ascii=len(messages) % 2 == 0)
+    # What the program does before the template: the role developer is system, and the arguments are parsed.
+    seen = json.loads(body.replace("<|", HIDDEN))
+    for m in seen["messages"]:
+        m["role"] = {"developer": "system"}.get(m["role"], m["role"])
+        for c in m.get("tool_calls", []):
+            c["function"]["arguments"] = json.loads(c["function"]["arguments"] or "{}")
+    return {"effort": effort, "body": body, "ids": render(seen["messages"], effort, {}, seen.get("tools"))}
+
+
 def talk(system, effort, turns):
     # Every text and thought becomes a name first, as in `chat`.
     names, messages = {"SYSTEMTEXT": system}, [{"role": "system", "content": "SYSTEMTEXT"}] * bool(system)
@@ -56,8 +105,8 @@ def chat(system, effort, text):
     return render(messages, effort, names)
 
 
-def render(messages, effort, names):
-    out = tok.apply_chat_template(messages, tokenize=False, reasoning_effort=effort)
+def render(messages, effort, names, tools=None):
+    out = tok.apply_chat_template(messages, tools=tools, tokenize=False, reasoning_effort=effort)
     ids = []
     while out:
         if out.startswith("<|"):
@@ -65,7 +114,7 @@ def render(messages, effort, names):
             ids.append(tok.convert_tokens_to_ids(mark))
         else:
             piece, out = out[:out.index("<|")], out[out.index("<|"):]
-            ids += encode(names.get(piece, piece))
+            ids += encode(names.get(piece, piece).replace(HIDDEN, "<|"))
     return ids
 
 
@@ -75,7 +124,8 @@ def encode(text):
 
 data = {"texts": [{"text": t, "ids": encode(t)} for t in TEXTS],
         "chats": [{"system": s, "effort": e, "text": t, "ids": chat(s, e, t)} for s, e, t in CHATS],
-        "talks": [talk(s, e, t) for s, e, t in TALKS]}
+        "talks": [talk(s, e, t) for s, e, t in TALKS],
+        "requests": [request(e, m, t) for e, m, t in REQUESTS]}
 json.dump(data, open(sys.argv[2], "w"), ensure_ascii=False)
 for n, p in enumerate(PROMPTS):
     print(n, data["chats"][n]["ids"] == json.load(open(f"check/ids/p{n}.json")))

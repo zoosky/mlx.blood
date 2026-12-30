@@ -1,0 +1,62 @@
+/// Requests that are refused, and what differs from the template on purpose. `check` compares the others with the reference.
+namespace mlx
+
+priv fn chat_marks() -> Tokenizer {
+    Tokenizer.of([], ["<|message_user|>", "<|message_model|>", "<|message_system|>", "<|message_tool|>", "<|content_text|>", "<|content_thinking|>", "<|content_xml|>", "<|content_invoke_tool_json|>", "<|end_message|>", "<|content_model_end_sampling|>"])
+}
+priv fn ids_of(body: str) -> Vec<u32> fails { MlxError } {
+    let v = std.json.Value.parse(body) catch { std.json.Bad { .. } => fail MlxError { message: "no JSON" } }
+    request_ids(chat_marks(), v, "none")?
+}
+priv fn refusal(body: str) -> str {
+    try {
+        let _ = ids_of(body)?
+        "accepted"
+    } catch { MlxError { message } => message }
+}
+priv fn with_messages(messages: str) -> str { refusal("{\"messages\":[$messages]}") }
+
+test "a wrong request says what is wrong" {
+    let call = r#"{"role":"assistant","tool_calls":[{"id":"a","type":"function","function":{"name":"f","arguments":ARGS}}]}"#
+    let cases: Vec<(str, str)> = [
+        ("", "messages must be a list with at least one message"),
+        ("1", "a message must be an object"),
+        (r#"{"content":"x"}"#, "a message has no role"),
+        (r#"{"role":"critic","content":"x"}"#, "the role critic is not supported"),
+        (r#"{"role":"user"}"#, "a message of the role user needs a content"),
+        (r#"{"role":"user","content":null}"#, "a message of the role user needs a content"),
+        (r#"{"role":"user","content":[]}"#, "a message of the role user needs a content"),
+        (r#"{"role":"user","content":7}"#, "content must be a string or a list of parts"),
+        (r#"{"role":"user","content":[{"type":"image_url","image_url":{"url":"x"}}]}"#, "content of type image_url is not supported, only text"),
+        (r#"{"role":"user","content":[{"type":"text"}]}"#, "a part of a content needs a text"),
+        (r#"{"role":"tool","content":"x"}"#, "a tool message needs a tool_call_id"),
+        (r#"{"role":"tool","content":"x","tool_call_id":"q"}"#, "no call before the tool message has the ID q"),
+        (r#"{"role":"assistant","tool_calls":{}}"#, "tool_calls must be a list"),
+        (r#"{"role":"assistant","tool_calls":[{"id":"a"}]}"#, "a tool call needs a function"),
+        (r#"{"role":"assistant","tool_calls":[{"function":{"name":"f"}}]}"#, "a tool call has no id"),
+        (r#"{"role":"assistant","function_call":{"name":"f"}}"#, "function_call is not supported, use tool_calls"),
+        (call.replace("ARGS", r#""[1]""#), "the arguments of a call of f must be an object"),
+        (call.replace("ARGS", r#""{\"a\":""#), "the arguments of a call of f are not valid JSON"),
+        (call.replace("ARGS", r#"{"a":1}"#), "arguments must be a string"),
+        (call.replace("ARGS", r#""{\"a\":1e999}""#), "the number 1e999 is too large"),
+    ]
+    for c in cases { assert with_messages(c.0) == c.1 }
+    assert refusal("{}") == "messages is missing"
+    let ask = r#"{"messages":[{"role":"user","content":"x"}],"tools":TOOLS}"#
+    let tools: Vec<(str, str)> = [
+        ("{}", "tools must be a list"),
+        (r#"[{"type":"custom"}]"#, "a tool of type custom is not supported, only function"),
+        (r#"[{"type":"function"}]"#, "a tool needs a function"),
+        (r#"[{"type":"function","function":{}}]"#, "a function has no name"),
+        (r#"[{"type":"function","function":{"name":"f","parameters":"x"}}]"#, "the parameters of f must be an object"),
+    ]
+    for c in tools { assert refusal(ask.replace("TOOLS", c.0)) == c.1 }
+}
+
+test "an ID that is used again means the latest call" {
+    // The template would join the names of both calls.
+    let turn = r#"{"role":"assistant","tool_calls":[{"id":"a","type":"function","function":{"name":"NAME","arguments":"{}"}}]},{"role":"tool","tool_call_id":"a","content":"!"}"#
+    let ids = ids_of("{\"messages\":[${turn.replace("NAME", "f")},${turn.replace("NAME", "g")}]}")?
+    let names: Vec<u32> = [ids[i + 1] for i in 0u64..ids.len() if ids[i] == 259]
+    assert names == [102, 103]
+}

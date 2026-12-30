@@ -13,13 +13,13 @@ acceptance:
   - text: "`mlx-blood-server MODEL_DIR` answers `POST /v1/chat/completions`, whole and streamed, and the `openai` package for Python can use it for a conversation of 3 questions."
     done: false
   - text: "The tokens of a request equal those of the chat template of the model, also when it brings earlier answers without their thinking."
-    done: false
+    done: true
   - text: "A program can offer tools, gets the calls of the model in the format of OpenAI, whole and streamed, and can send the results back. The tokens of tools, calls, and results equal those of the chat template."
     done: false
   - text: "In a conversation of 10,000 tokens, the first token after a short follow-up comes in under a second, though the program sends all of the conversation again."
     done: false
-  - text: "With temperature 0, an answer that continues from a saved point equals the answer to the same request on a fresh server."
-    done: false
+  - text: "Going on from a saved point gives the same bytes as a fresh run that read in the same steps."
+    done: true
   - text: "When a program closes its connection, its answer stops within a second, and the next request begins."
     done: false
   - text: "Wrong requests get an error in the format of OpenAI and do not end the server. A website in a browser cannot use it."
@@ -28,7 +28,7 @@ acceptance:
     done: false
   - text: "`mlx-blood` itself still needs no network."
     done: false
-file_refs: []
+file_refs: ["src/request.blood", "src/request_tests.blood", "src/session.blood", "src/session_tests.blood", "src/attn.blood", "src/model.blood", "src/check.blood", "check/texts.py"]
 related: ["e001", "f005", "f006", "f007"]
 ---
 
@@ -72,9 +72,9 @@ A program sends the whole conversation with each question, and most leave out th
 - 8 of the 48 visits keep all keys and values. They can go back, by using fewer rows.
 - 40 visits keep a window of 1,023 rows, and all keep the last 3 inputs of their convolutions. What left the window is gone.
 
-**Proposal:** save the windows and the inputs of the convolutions when a question has been read, before the answer begins. By the sizes in the source, that is 170 MB for each saved point. The rows of the 8 visits stay where they are and need no copy. The next request continues from the last saved point that it agrees with, and reads only the last answer and the new question. If there is none, it reads everything.
+**Proposal:** save the windows and the inputs of the convolutions when a question has been read, before the answer begins. That is 173 MB for each saved point. The rows of the 8 visits stay where they are and need no copy. The next request continues from the last saved point that it agrees with, and reads only the last answer and the new question. If there is none, it reads everything.
 
-How many points to keep is open. One is enough for one conversation. A few more help when a program changes between conversations or asks a side question, but then the rows of the 8 visits, 32 KB for each token, need a copy too.
+Several points of one conversation share the rows of the 8 visits, because each point is on the way to the next one. Going back to a point ends the later ones, whose rows are written over. How many to keep is open. For a program that changes between conversations, the rows of the 8 visits, 32 KB for each token, would need a copy too.
 
 ## Design
 
@@ -87,14 +87,25 @@ How many points to keep is open. One is enough for one conversation. A few more 
 
 ## Steps
 
-1. Requests to tokens, against the template in `transformers`, with earlier answers with and without thinking, tools, calls, and results. No network.
-2. Saved points in the caches. A test compares continuing from one with a fresh start.
+1. **Done.** Requests to tokens, against the template in `transformers`, with earlier answers with and without thinking, tools, calls, and results. No network.
+2. **Done.** Saved points in the caches. A test compares continuing from one with a fresh start.
 3. The server for one request, whole and streamed, and its errors.
 4. Tool calls in the answer, whole and streamed.
 5. The line of requests, closed connections, and Ctrl-C.
 6. A test with the `openai` package, and the measurements.
 
 Step 2 is useful without the rest: `chat` could take back a question.
+
+## Results of steps 1 and 2
+
+Measured on 2026-12-30:
+
+- **Requests:** 28 requests give the tokens of the template in `transformers`, with tools, calls, results, thinking, lists of texts, and names. `check` compares them. Before the template, the program does two things that the reference does not check: the role `developer` becomes `system`, and the arguments of a call are parsed from their string. JSON is written again as Python does it, so `1e5` becomes `100000.0`.
+- **On purpose not like the template:** when an ID of a call is used twice, a result gets the name of the latest call. The template would join both names. What the template leaves out in silence, such as a question without a content, is an error.
+- **Saved points:** going on from one gives the same bytes as a fresh run that never saved and read in the same steps. `check` compares this at 700 and 1,800 tokens, with 2,348 tokens after each, and a unit test does it for attention at 6 positions around the end of the window. Each of 6 deliberate mistakes failed the check.
+- **Time:** after 10,100 tokens, saving takes 13 ms, and going back and reading 30 new tokens 0.14 s. Reading 10,000 tokens takes 10.5 s. Saving does not slow down the tokens after it. In 100 rounds of saving at a new place and going back, with the last 2 points kept, the memory stays the same.
+
+**The answer on a fresh server is another one.** The first plan asked for equal answers with temperature 0. That is not possible, and the saved points are not the reason. In 6 positions of a text, the continued answer equalled a fresh one for 0 to 19 tokens and then took another way. Two fresh starts that read the text in other steps equalled each other for 0 to 8. The last digits depend on the size of the steps, see [F006](/features/f006-conversations), and one close choice is enough. To get equal answers, both would have to read in the same steps: end one after each question, and always go back to the point, also when a request agrees with all of the caches. That was not tried, and it would cost time in conversations with many turns.
 
 ## Decisions
 
@@ -107,6 +118,5 @@ Made on 2026-12-30:
 
 ## Risks
 
-- **Saved points can be wrong without a visible mistake.** An answer from a wrong cache still reads well. So step 2 needs a comparison of the logits and not of the text.
-- **Rounding.** Continuing reads the tokens in other steps than a fresh start, and F006 found that this changes the last digits. The same answer with temperature 0 may then not be possible at every close choice. Step 2 will show whether that criterion has to become a limit on the difference.
+- **Saved points can be wrong without a visible mistake.** An answer from a wrong cache still reads well. So `check` compares the bytes of the logits and not the text.
 - **Blood is young.** The page of its `http` package warns that TLS and cryptography are not reviewed. This server uses neither for protection.

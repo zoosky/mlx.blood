@@ -1,0 +1,189 @@
+/// The messages and tools of a request in the format of OpenAI, as the tokens that the chat_template.jinja of the model gives them.
+/// check/texts.json has requests with the tokens of the template. The checks of fields are adapted from request.blood of llama.blood.
+///
+/// Everything here comes from another program, so what the template would leave out or stop at is an error with a message.
+namespace mlx
+
+priv fn wrong(message: str) -> MlxError { MlxError { message: message.clone() } }
+
+/// The field `key`. A null counts as absent.
+pub fn field_of(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let .Some(x) = v.get_view(key) else { return .None }
+    if x.is_null() { .None } else { .Some(x.to_owned()) }
+}
+/// The text of the field `key`, or an empty one when it is absent.
+pub fn text_field(v: std.json.Value, key: str) -> str fails { MlxError } {
+    let .Some(x) = field_of(v, key) else { return "" }
+    x.as_str() ?? fail wrong("$key must be a string")
+}
+priv fn name_field(v: std.json.Value, key: str, of: str) -> str fails { MlxError } {
+    let s = text_field(v, key)?
+    if s == "" { fail wrong("$of has no $key") }
+    s
+}
+
+/// A number as Python writes it, because the template runs there: 1e5 is 100000.0, and 0.00001 is 1e-05.
+priv fn python_number(v: std.json.Value) -> str fails { MlxError } {
+    let text = v.encode()
+    if !text.contains(".") && !text.contains("e") && !text.contains("E") { return if text == "-0" { "0" } else { text } }
+    let x = v.as_f64() ?? fail wrong("the number $text is too large")
+    let out = std.json.Value.from_f64(x).encode()
+    let sign = if out.starts_with("-") { "-" } else { "" }
+    let size = out[sign.len()..out.len()].clone()
+    if size.starts_with("0.0000") && size.len() > 6 {
+        let digits = size[6..size.len()].clone()
+        let rest = if digits.len() > 1 { ".${digits[1..digits.len()]}" } else { "" }
+        return "$sign${digits[0..1]}${rest}e-05"
+    }
+    // An exponent has 2 digits at least.
+    let n = out.len()
+    if n > 3 && out.byte(n - 3) == 'e' { "${out[0..n - 1]}0${out[n - 1..n]}" } else { out }
+}
+
+/// JSON as the filter `tojson` of the template writes it, without spaces. `sorted` puts the keys of this object in order, and `deep` those
+/// of all objects inside. Of a key that is there twice, the last value counts.
+priv fn python_json(v: std.json.Value, sorted: bool, deep: bool) -> str fails { MlxError } {
+    match v {
+        .Number { .. } => python_number(v)?
+        .List { items } => {
+            let parts: Vec<str> = []
+            for i in 0u64..items.len() { parts.push(python_json(items[i], deep, deep)?) }
+            "[${std.text.join(parts, ",")}]"
+        }
+        .Object { keys, values } => {
+            let last: Map<str, u64> = Map.new()
+            let order: Vec<str> = []
+            for i in 0u64..keys.len() {
+                if !last.contains(keys[i]) { order.push(keys[i].clone()) }
+                last.insert(keys[i].clone(), i)
+            }
+            if sorted { order.sort() }
+            let parts: Vec<str> = []
+            for k in order { parts.push("${std.json.encode<str>(k)}:${python_json(values[last.lookup(k) ?? 0], deep, deep)?}") }
+            "{${std.text.join(parts, ",")}}"
+        }
+        _ => v.encode()
+    }
+}
+
+priv fn block(tok: Tokenizer, role: str, name: str, kind: str, text: str, mut out: Vec<u32>) fails { MlxError } {
+    out.push(tok.mark(role)?)
+    for id in tok.encode(name) { out.push(id) }
+    out.push(tok.mark(kind)?)
+    for id in tok.encode(text) { out.push(id) }
+    out.push(tok.mark("<|end_message|>")?)
+}
+
+/// The texts of a message, each of which the template writes as a message of its own.
+priv fn content_texts(m: std.json.Value) -> Vec<str> fails { MlxError } {
+    let .Some(c) = field_of(m, "content") else { return [] }
+    if c.as_str() is .Some(s) { return [s] }
+    if !c.is_array() { fail wrong("content must be a string or a list of parts") }
+    let out: Vec<str> = []
+    for i in 0u64..c.len() {
+        let .Some(p) = c.at_view(i) else { break }
+        let kind = name_field(p, "type", "a part of a content")?
+        if kind != "text" { fail wrong("content of type $kind is not supported, only text") }
+        if field_of(p, "text") is .None { fail wrong("a part of a content needs a text") }
+        out.push(text_field(p, "text")?)
+    }
+    out
+}
+
+/// A tool call that the conversation has, to find the name for its result.
+priv struct Known_call { id: str, name: str }
+
+priv fn tool_specs(tools: std.json.Value) -> str fails { MlxError } {
+    if !tools.is_array() { fail wrong("tools must be a list") }
+    let parts: Vec<str> = []
+    for i in 0u64..tools.len() {
+        let .Some(t) = tools.at_view(i) else { break }
+        let kind = name_field(t, "type", "a tool")?
+        if kind != "function" { fail wrong("a tool of type $kind is not supported, only function") }
+        let f = field_of(t, "function") ?? fail wrong("a tool needs a function")
+        let name = name_field(f, "name", "a function")?
+        let schema = "{}"
+        if field_of(f, "parameters") is .Some(p) {
+            if !p.is_object() { fail wrong("the parameters of $name must be an object") }
+            schema = python_json(p, true, true)?
+        }
+        parts.push("{\"description\":${std.json.encode<str>(text_field(f, "description")?)},\"name\":${std.json.encode<str>(name)},\"parameters\":$schema,\"type\":\"function\"}")
+    }
+    if parts.is_empty() { "" } else { "[${std.text.join(parts, ",")}]" }
+}
+
+/// The arguments of a call, which are JSON in a string, as the template writes them.
+priv fn call_arguments(f: std.json.Value, name: str) -> str fails { MlxError } {
+    let raw = text_field(f, "arguments")?
+    if raw.trim() == "" { return "{}" }
+    let v = std.json.Value.parse(raw) catch { std.json.Bad { .. } => fail wrong("the arguments of a call of $name are not valid JSON") }
+    if !v.is_object() { fail wrong("the arguments of a call of $name must be an object") }
+    python_json(v, true, false)?
+}
+
+/// Writes an answer of the model, and adds its calls to `calls`.
+priv fn put_answer(tok: Tokenizer, m: std.json.Value, mut calls: Vec<Known_call>, mut out: Vec<u32>) fails { MlxError } {
+    let role = "<|message_model|>"
+    let own = text_field(m, "name")?
+    let thought = text_field(m, "reasoning_content")?
+    if thought != "" { block(tok, role, own, "<|content_thinking|>", thought, mut out)? }
+    let list = field_of(m, "tool_calls") ?? std.json.Value.Null
+    if !list.is_null() && !list.is_array() { fail wrong("tool_calls must be a list") }
+    if field_of(m, "function_call") is .Some(_) { fail wrong("function_call is not supported, use tool_calls") }
+    // An empty text next to calls or a thought is no message.
+    let plain = (field_of(m, "content") ?? std.json.Value.Null).is_str()
+    for text in content_texts(m)? { if !(plain && text == "" && (thought != "" || list.len() > 0)) { block(tok, role, own, "<|content_text|>", text, mut out)? } }
+    for i in 0u64..list.len() {
+        let .Some(c) = list.at_view(i) else { break }
+        let id = name_field(c, "id", "a tool call")?
+        let f = field_of(c, "function") ?? fail wrong("a tool call needs a function")
+        let name = name_field(f, "name", "a function")?
+        if own != "" && own != name { fail wrong("the answer of $own has a call of $name") }
+        block(tok, role, name, "<|content_invoke_tool_json|>", "{\"name\":${std.json.encode<str>(name)},\"args\":${call_arguments(f, name)?}}", mut out)?
+        calls.push(Known_call { id, name })
+    }
+    out.push(tok.mark("<|content_model_end_sampling|>")?)
+}
+
+/// The tokens of the `messages` and `tools` of a request. The model starts its answer on its own.
+pub fn request_ids(tok: Tokenizer, body: std.json.Value, effort: str) -> Vec<u32> fails { MlxError } {
+    let list = field_of(body, "messages") ?? fail wrong("messages is missing")
+    if !list.is_array() || list.len() == 0 { fail wrong("messages must be a list with at least one message") }
+    let out: Vec<u32> = []
+    let calls: Vec<Known_call> = []
+    if field_of(body, "tools") is .Some(t) {
+        let specs = tool_specs(t)?
+        if specs != "" { block(tok, "<|message_system|>", "tool_declare", "<|content_xml|>", specs, mut out)? }
+    }
+    // The effort comes before the first message that is not of the system.
+    let told = false
+    for i in 0u64..list.len() {
+        let .Some(m) = list.at_view(i) else { break }
+        if !m.is_object() { fail wrong("a message must be an object") }
+        let role = name_field(m, "role", "a message")?
+        let system = role == "system" || role == "developer"
+        if !told && !system {
+            put_effort(tok, effort, mut out)?
+            told = true
+        }
+        if role == "assistant" {
+            put_answer(tok, m, mut calls, mut out)?
+            continue
+        }
+        if !system && role != "user" && role != "tool" { fail wrong("the role $role is not supported") }
+        let name = ""
+        if role == "tool" {
+            // The latest call with the ID counts, because some programs use an ID again.
+            let id = text_field(m, "tool_call_id")?
+            for c in calls { if c.id == id { name = c.name.clone() } }
+            let given = text_field(m, "name")?
+            if given != "" { name = given }
+            if name == "" { fail wrong(if id == "" { "a tool message needs a tool_call_id" } else { "no call before the tool message has the ID $id" }) }
+        }
+        let texts = content_texts(m)?
+        if texts.is_empty() { fail wrong("a message of the role $role needs a content") }
+        for text in texts { block(tok, if system { "<|message_system|>" } else if role == "user" { "<|message_user|>" } else { "<|message_tool|>" }, name, "<|content_text|>", text, mut out)? }
+    }
+    if !told { put_effort(tok, effort, mut out)? }
+    out
+}

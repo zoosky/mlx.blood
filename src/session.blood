@@ -1,0 +1,93 @@
+/// The conversation in the caches, for programs that send all of it with every question. Most of them leave out what the model thought, so a
+/// request agrees with the caches only up to the last question. A point is saved there, and the next request goes on from it.
+namespace mlx
+
+/// A point, and the logits of the token before it, for a request that asks the same again.
+priv struct Place { point: Point, logits: Arr }
+
+pub struct Session {
+    s: Stream
+    /// The tokens in the caches.
+    pub ids: Vec<u32>
+    /// In the order of their positions. All of them are on the way to `ids`.
+    places: Vec<Place>
+    most: u64
+    /// Of the last token in `ids`. The session frees them.
+    pub logits: Option<Arr>
+}
+
+/// Keeps the last `most` points, which take 170 MB each once the conversation has 1,023 tokens.
+pub fn Session.new(most: u64) -> Session needs { Mlx } { Session { s: Stream.new(), ids: [], places: [], most, logits: .None } }
+
+/// The number of tokens that both begin with.
+pub fn agreeing(a: [u32], b: [u32]) -> u64 {
+    let n = std.num.min(a.len(), b.len())
+    let i: u64 = 0
+    while i < n && a[i] == b[i] { i += 1 }
+    i
+}
+
+priv fn Session.now(mut c: Session, logits: Option<Arr>) needs { Mlx } {
+    if c.logits is .Some(a) { a.free() }
+    c.logits = logits
+}
+/// Forgets the points from number `n` on.
+priv fn Session.forget(mut c: Session, n: u64) needs { Mlx } {
+    while c.places.len() > n {
+        let p = c.places[c.places.len() - 1]
+        p.point.free()
+        p.logits.free()
+        c.places.truncate(c.places.len() - 1)
+    }
+}
+
+/// Forgets everything. A session needs this after an error of MLX, because its caches may be half of a step ahead.
+pub fn Session.clear(mut c: Session) needs { Mlx } {
+    c.forget(0)
+    c.now(.None)
+    for a in c.s.held() { a.free() }
+    c.s = Stream.new()
+    c.ids = []
+}
+
+/// Goes to the last place that agrees with `ids`, and returns how many of them are read already. The caller gives the rest to `read`.
+/// If it is all of them, `logits` has what follows.
+pub fn Session.start(mut c: Session, ids: [u32]) -> u64 needs { Mlx } fails { MlxError } {
+    let same = agreeing(c.ids, ids)
+    if same == c.ids.len() { return same }
+    let n = c.places.len()
+    while n > 0 && c.places[n - 1].point.pos > same { n -= 1 }
+    if n == 0 {
+        c.clear()
+        return 0
+    }
+    // The next step writes over the rows of the later points.
+    c.forget(n)
+    let p = c.places[n - 1]
+    c.s.back(p.point)?
+    c.ids = c.ids[0..p.point.pos].to_vec()
+    c.now(.Some(p.logits.keep()))
+    c.ids.len()
+}
+
+/// Runs at most CHUNK tokens, the next ones of the conversation.
+pub fn Session.read(mut c: Session, m: Model, ids: [u32]) needs { Mlx, std.sys.Fs } fails { MlxError } {
+    let a = advance(m, mut c.s, ids, false, "")?
+    c.now(.Some(a))
+    for id in ids { c.ids.push(id) }
+}
+
+/// Saves a point here.
+pub fn Session.save(mut c: Session) needs { Mlx } fails { MlxError } {
+    let a = c.logits ?? return
+    let n = c.places.len()
+    if c.most == 0 || (n > 0 && c.places[n - 1].point.pos == c.ids.len()) { return }
+    let point = c.s.save()?
+    if n == c.most {
+        let first = c.places[0]
+        first.point.free()
+        first.logits.free()
+        c.places = c.places[1..n].to_vec()
+    }
+    c.places.push(Place { point, logits: a.keep() })
+}

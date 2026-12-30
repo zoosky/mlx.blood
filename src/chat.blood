@@ -30,11 +30,14 @@ priv fn message(tok: Tokenizer, role: str, text: str, mut out: Vec<u32>) fails {
     out.push(tok.mark("<|end_message|>")?)
 }
 
+/// The message that tells the model how much to think.
+pub fn put_effort(tok: Tokenizer, effort: str, mut out: Vec<u32>) fails { MlxError } { message(tok, "<|message_system|>", "Thinking effort level: ${effort_number(effort)?}", mut out)? }
+
 /// The tokens before the first question.
 pub fn chat_start(tok: Tokenizer, system: str, effort: str) -> Vec<u32> fails { MlxError } {
     let out: Vec<u32> = []
     if system != "" { message(tok, "<|message_system|>", system, mut out)? }
-    message(tok, "<|message_system|>", "Thinking effort level: ${effort_number(effort)?}", mut out)?
+    put_effort(tok, effort, mut out)?
     out
 }
 /// Adds a question. The model starts its answer on its own.
@@ -394,14 +397,17 @@ priv struct KnownChat { system: str, effort: str, text: str, ids: Vec<u32> }
 priv struct KnownTurn { text: str, answer: Vec<u32> }
 @derive(std.Json)
 priv struct KnownTalk { system: str, effort: str, turns: Vec<KnownTurn>, ids: Vec<u32> }
+/// `body` is the JSON of a request, as text.
 @derive(std.Json)
-priv struct Known { texts: Vec<KnownText>, chats: Vec<KnownChat>, talks: Vec<KnownTalk> }
+priv struct KnownRequest { effort: str, body: str, ids: Vec<u32> }
+@derive(std.Json)
+priv struct Known { texts: Vec<KnownText>, chats: Vec<KnownChat>, talks: Vec<KnownTalk>, requests: Vec<KnownRequest> }
 
 /// The tokens of the texts and chats in a file against those of the reference, which are in it too.
 pub fn check_texts(dir: str, path: str) needs { std.sys.Fs, std.sys.Stdio } fails { MlxError } {
     let raw = try { std.text.from_utf8_slice(std.sys.Fs.read(path)?)? } catch { _ => fail MlxError { message: "cannot read $path" } }
     let known: Known = try { std.json.decode(raw)? } catch { std.json.Bad { .. } => fail MlxError { message: "$path is not a list of texts and chats" } }
-    if known.texts.is_empty() || known.chats.is_empty() || known.talks.is_empty() { fail MlxError { message: "$path has no texts, chats, or conversations" } }
+    if known.texts.is_empty() || known.chats.is_empty() || known.talks.is_empty() || known.requests.is_empty() { fail MlxError { message: "$path has no texts, chats, conversations, or requests" } }
     let tok = Tokenizer.open(dir)?
     for x in known.texts {
         if tok.encode(x.text) != x.ids { fail MlxError { message: "other tokens than the reference: ${std.json.encode<str>(x.text)}" } }
@@ -427,7 +433,11 @@ pub fn check_texts(dir: str, path: str) needs { std.sys.Fs, std.sys.Stdio } fail
         }
         if ids != x.ids { fail MlxError { message: "other tokens than the reference in a conversation of ${x.turns.len()} questions" } }
     }
-    say("ok     tokens: ${known.texts.len()} texts, ${known.chats.len()} chats, and ${known.talks.len()} conversations as in the reference")?
+    for x in known.requests {
+        let body = std.json.Value.parse(x.body) catch { std.json.Bad { .. } => fail MlxError { message: "$path has a request that is not JSON" } }
+        if request_ids(tok, body, x.effort)? != x.ids { fail MlxError { message: "other tokens than the reference in the request: ${x.body}" } }
+    }
+    say("ok     tokens: ${known.texts.len()} texts, ${known.chats.len()} chats, ${known.talks.len()} conversations, and ${known.requests.len()} requests as in the reference")?
 }
 
 /// Prints the tokens of every text of a JSON list, a list per line. With `chats`, each text is a question.

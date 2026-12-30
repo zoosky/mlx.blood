@@ -320,10 +320,7 @@ pub fn Stream.settle(mut s: Stream, with: [Arr]) needs { Mlx } fails { MlxError 
     for x in s.mem { for a in [x.k, x.v, x.hk, x.hv, x.ha, x.hm] { list.push(a) } }
     for x in s.trace { list.push(x.1) }
     eval(list)?
-    for v in 0u64..VISITS {
-        let x = s.mem[v]
-        s.mem[v] = Memory { used: x.used, room: x.room, k: x.k.keep(), v: x.v.keep(), hk: x.hk.keep(), hv: x.hv.keep(), ha: x.ha.keep(), hm: x.hm.keep() }
-    }
+    for v in 0u64..VISITS { s.mem[v] = s.mem[v].kept() }
 }
 /// The caches of a stream, for the caller to free, for instance those before a step.
 pub fn Stream.held(s: Stream) -> Vec<Arr> {
@@ -331,3 +328,33 @@ pub fn Stream.held(s: Stream) -> Vec<Arr> {
     for x in s.mem { for a in [x.k, x.v, x.hk, x.hv, x.ha, x.hm] { out.push(a) } }
     out
 }
+
+/// A place in a stream to go back to.
+pub struct Point { pub pos: u64, mem: Vec<Memory> }
+
+/// Saves where the stream is. `Point.free` gives the memory back.
+pub fn Stream.save(s: Stream) -> Point needs { Mlx } fails { MlxError } {
+    let mark = mlx_mark()
+    let mem: Vec<Memory> = [s.mem[v].saved(visit_layer(v) % 6 == 5) for v in 0u64..VISITS]
+    let list: Vec<Arr> = []
+    for x in mem { for a in [x.k, x.v, x.hk, x.hv, x.ha, x.hm] { list.push(a) } }
+    eval(list)?
+    for v in 0u64..VISITS { mem[v] = mem[v].kept() }
+    mlx_release(mark)
+    Point { pos: s.pos, mem }
+}
+/// Goes back to a point of this stream. It stays valid, but points after it do not, because the next steps write over their rows.
+pub fn Stream.back(mut s: Stream, p: Point) needs { Mlx } fails { MlxError } {
+    if p.pos > s.pos { fail MlxError { message: "the stream is at ${s.pos}, before the point ${p.pos}" } }
+    let mark = mlx_mark()
+    let old = s.held()
+    for v in 0u64..VISITS {
+        let m = s.mem[v]
+        m.back(p.mem[v], visit_layer(v) % 6 == 5)
+        s.mem[v] = m.kept()
+    }
+    for a in old { a.free() }
+    mlx_release(mark)
+    s.pos = p.pos
+}
+pub fn Point.free(p: Point) needs { Mlx } { for x in p.mem { for a in [x.k, x.v, x.hk, x.hv, x.ha, x.hm] { a.free() } } }

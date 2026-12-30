@@ -58,6 +58,8 @@ A question, its answer, and what came before have at most 128,000 tokens togethe
 | `src/chat.blood` | The chat format and the command `chat` |
 | `src/editor.blood` | The editor for the questions on a terminal |
 | `src/sampler.blood` | Draws the next token |
+| `src/request.blood` | The messages and tools of a request in the format of OpenAI, as tokens. For the server, which is not there yet |
+| `src/session.blood` | Saved points in a conversation, to go on from. For the server too |
 | `src/tokenizer.blood` | Text to tokens and back |
 | `src/unicode.blood` | The classes of characters, written by `check/unicode.py` |
 | `src/check.blood` | The check of the whole model |

@@ -152,3 +152,45 @@ test "the convolution and the rounding equal the array operations" (seed: u64) {
         assert apart(got.1.rounded(), want.1, 6912)? == 0.0f32
     }
 }
+
+/// Steps from a position on, and what they gave.
+priv fn go_on(a: Attn, seed: u64, mut m: Memory, from: u64, sizes: [i32]) -> Vec<u8> needs { Mlx } fails { MlxError } {
+    let pos = from
+    let out: Vec<u8> = []
+    for t in sizes {
+        // A step frees nothing here, so it evaluates its caches like a real one, before the next one writes into them.
+        let xin = [random(seed + pos + i, t, 2304, 0.5f32).to(BF16).to(F32) for i in 20u64..23]
+        out.append_cloned(attention(a, xin, mut m, pos, t).bytes(t.to_u64() * 3072, 4)?)
+        eval([m.k, m.v, m.hk, m.hv])?
+        pos += t.to_u64()
+    }
+    out
+}
+test "a saved point gives the same bytes again" {
+    let seed: u64 = 5
+    provide { Mlx } {
+        mlx_open()?
+        // Before, at, and after the end of a window, and after its buffers were made again.
+        let starts: Vec<Vec<i32>> = [[5], [1022], [1023], [1024], [1000, 700], [1100, 1100, 1]]
+        for start in starts {
+            let pos: u64 = 0
+            for t in start { pos += t.to_u64() }
+            for full in [false, true] {
+                let a = sample_attn(seed, full)
+                let m = Memory.new()
+                let _ = go_on(a, seed, mut m, 0, start)?
+                let point = m.saved(full)
+                eval([point.k, point.v, point.hk, point.hv, point.ha, point.hm])?
+                let first = go_on(a, seed, mut m, pos, [1, 3, 40, 1100, 1, 1030, 1])?
+                // Something else in between, so that nothing is right by chance.
+                m.back(point, full)
+                let other = go_on(a, seed + 1, mut m, pos, [2, 30])?
+                assert other[0..4 * 3072] != first[0..4 * 3072]
+                for _again in 0u64..2 {
+                    m.back(point, full)
+                    assert go_on(a, seed, mut m, pos, [1, 3, 40, 1100, 1, 1030, 1])? == first
+                }
+            }
+        }
+    }
+}

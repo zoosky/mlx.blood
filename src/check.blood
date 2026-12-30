@@ -122,6 +122,60 @@ priv fn run(m: Model, texts: [Text], plain: bool, single: bool) -> Found needs {
     found
 }
 
+/// Reads `ids` in steps of the sizes, and returns the logits after each one.
+priv fn read_on(m: Model, mut c: Session, ids: [u32], sizes: [u64]) -> Vec<Vec<u8>> needs { Mlx, std.sys.Fs } fails { MlxError } {
+    let out: Vec<Vec<u8>> = []
+    for n in sizes {
+        // The text again and again, because a point needs more tokens after it than the text has.
+        c.read(m, [ids[(c.ids.len() + i) % ids.len()] for i in 0u64..n])?
+        let a = c.logits ?? fail MlxError { message: "a step gave no logits" }
+        out.push(a.bytes(200058, 4)?)
+    }
+    out
+}
+/// Going on from a saved point must give the same bytes as a session that never saved, with other tokens in between. Points are before and after the
+/// 1,023 tokens of a window, and the tokens after them fill all buffers twice.
+priv fn check_points(m: Model, ids: [u32]) needs { Mlx, std.sys.Fs, std.sys.Stdio } fails { MlxError } {
+    let sizes: [u64; 9] = [1, 9, 500, 512, 512, 1, 512, 300, 1]
+    let c = Session.new(2)
+    let before = mlx_active()
+    let whole: Vec<u32> = []
+    let marks: Vec<u64> = []
+    let known: Vec<Vec<Vec<u8>>> = []
+    let leads: Vec<Vec<u64>> = [[512, 188], [512, 512, 76]]
+    for lead in leads {
+        let _ = read_on(m, mut c, ids, lead)?
+        c.save()?
+        marks.push(c.ids.len())
+        whole = c.ids.clone()
+        known.push(read_on(m, mut c, ids, sizes)?)
+        // Back to the point, so that the second one is on the same way.
+        if c.start(whole)? != whole.len() { fail MlxError { message: "a saved point was not found" } }
+    }
+    let never = Session.new(0)
+    let _ = read_on(m, mut never, ids, leads[0])?
+    if read_on(m, mut never, ids, sizes)? != known[0] { fail MlxError { message: "saving a point changes the numbers after it" } }
+    never.clear()
+    // The later point first, because going back to the earlier one ends it.
+    for i in [1u64, 1, 0, 0] {
+        let ask = whole[0..marks[i]].to_vec()
+        ask.push(ids[0])
+        if c.start(ask)? != marks[i] { fail MlxError { message: "the point at ${marks[i]} was not found" } }
+        if read_on(m, mut c, ids, sizes)? != known[i] { fail MlxError { message: "going on from the point at ${marks[i]} gives other numbers" } }
+        let _ = c.start(ask)?
+        let _ = read_on(m, mut c, ids[5..ids.len()], [40u64, 1])?
+    }
+    // Saving at a new place each time, as a conversation does, frees the oldest point.
+    for i in 0u64..20 {
+        c.read(m, ids[i..i + 1])?
+        c.save()?
+    }
+    if c.places.len() != 2 { fail MlxError { message: "${c.places.len()} points are left of the last 2" } }
+    c.clear()
+    if mlx_active() > before + 50_000_000 { fail MlxError { message: "the saved points left ${(mlx_active() - before) / 1_000_000} MB" } }
+    say("ok     points: going on from ${marks[0]} and ${marks[1]} tokens gives the same numbers again")?
+}
+
 pub fn check_model(dir: str, from: str) needs { Mlx, std.sys.Fs, std.sys.Stdio } fails { MlxError } {
     let texts = read_texts("$from/reference.bin")?
     check_texts(dir, "$from/texts.json")?
@@ -144,6 +198,7 @@ pub fn check_model(dir: str, from: str) needs { Mlx, std.sys.Fs, std.sys.Stdio }
     bad += report("long text, plain", end, 0, LONG_PLAIN)?
     bad += report("its end, token by token", end, long[0].split - long[0].first, LONG_END)?
     bad += report("long text", run(m, long, false, false)?, 0, LONG)?
+    check_points(m, long[0].ids)?
     say("peak ${mlx_peak() / 1_000_000} MB")?
     if bad > 0 { fail MlxError { message: "$bad of 6 comparisons are above their limit" } }
     say("all checks pass")?

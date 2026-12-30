@@ -37,6 +37,11 @@ pub fn Memory.new() -> Memory needs { Mlx } {
     Memory { used: 0, room: 0, k: e.keep(), v: e.keep(), hk: kv.keep(), hv: kv.keep(), ha: zeros([3, 2304], BF16).keep(), hm: x.keep() }
 }
 
+/// The same with handles that `mlx_release` does not free.
+pub fn Memory.kept(m: Memory) -> Memory needs { Mlx } {
+    Memory { used: m.used, room: m.room, k: m.k.keep(), v: m.v.keep(), hk: m.hk.keep(), hv: m.hv.keep(), ha: m.ha.keep(), hm: m.hm.keep() }
+}
+
 /// Rows of free room in new buffers for keys and values.
 priv const SPARE: i32 = 1024
 
@@ -55,6 +60,43 @@ priv fn Memory.add(mut m: Memory, k: Arr, v: Arr, full: bool, t: i32) needs { Ml
         m.used = old + t
         m.room = m.used + SPARE
     }
+}
+
+/// `n` rows of `a` in a buffer of their own, which has `shape` with one row more. An update of a whole array could be a view of `a`, and that
+/// would hold the buffer of `a`, so that every later step had to copy it.
+priv fn own_rows(a: Arr, from: [i32], to: [i32], shape: [i32], dtype: u32) -> Arr needs { Mlx } {
+    let at = from.to_vec()
+    for x in to { at.push(x) }
+    zeros(shape, dtype).put(a.slice(at), 0)
+}
+/// A copy to go back to, for the caller to evaluate and keep. In a FULL layer the rows before the step stay in the buffers, so it needs
+/// only their number. A sliding window loses rows, so the copy has the last 1,023.
+pub fn Memory.saved(m: Memory, full: bool) -> Memory needs { Mlx } {
+    let n = if full { 0i32 } else { std.num.min(m.used, 1023i32) }
+    let from = [m.used - n, 0, 0]
+    let to = [m.used, 8, 128]
+    let size = [n + 1, 8, 128]
+    Memory {
+        used: if full { m.used } else { n }, room: m.room,
+        k: own_rows(m.k, from, to, size, BF16), v: own_rows(m.v, from, to, size, BF16),
+        hk: own_rows(m.hk, [0, 0], [3, 1024], [4, 1024], BF16), hv: own_rows(m.hv, [0, 0], [3, 1024], [4, 1024], BF16),
+        ha: own_rows(m.ha, [0, 0], [3, 2304], [4, 2304], BF16), hm: own_rows(m.hm, [0, 0], [3, 2304], [4, 2304], F32),
+    }
+}
+/// Goes back to a copy, which stays as it is. The arrays are views of it. A FULL layer takes its rows from `m`, which must have gone on from
+/// the copy.
+pub fn Memory.back(mut m: Memory, to: Memory, full: bool) needs { Mlx } {
+    if !full {
+        m.k = to.k.slice([0, 0, 0, to.used, 8, 128])
+        m.v = to.v.slice([0, 0, 0, to.used, 8, 128])
+        // Without room, the next step makes new buffers.
+        m.room = to.used
+    }
+    m.used = to.used
+    m.hk = to.hk.slice([0, 0, 3, 1024])
+    m.hv = to.hv.slice([0, 0, 3, 1024])
+    m.ha = to.ha.slice([0, 0, 3, 2304])
+    m.hm = to.hm.slice([0, 0, 3, 2304])
 }
 
 /// in0 has the 3 rows before the step and those of the step, and in1 the taps.
