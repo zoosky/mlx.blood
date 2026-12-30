@@ -2,7 +2,7 @@
 
 Runs Inkling 2 Mini on Apple Silicon. The model is written in [Blood](https://github.com/anomalyco/blood) as array operations, and [MLX](https://github.com/ml-explore/mlx) runs them on the GPU through its C API.
 
-It is an early version: it always takes the most likely token, and it has no server.
+It is an early version, and it has no server.
 
 ## Build
 
@@ -35,6 +35,9 @@ The answer goes to stdout as it is made. The model thinks first, and that goes t
 | `-n N` | The most tokens, thinking included. 8,192 if not given |
 | `--system TEXT` | Instructions that come before the question |
 | `--effort NAME` | How much the model thinks: `none` (the default), `minimal`, `low`, `medium`, `high`, `xhigh`, or `max` |
+| `--temp T` | How freely tokens are drawn. 1 if not given, as the makers of the model set it. 0 always takes the most likely token |
+| `--top-p P` | Draws only from the most likely tokens that together reach the probability P. 1 if not given, which is all tokens |
+| `--seed N` | Gives the same answer again. Without it, the seed is random and shown before the answer |
 
 In a conversation, every line is a question, and the model sees the questions and answers before it. Ctrl-C stops an answer, and Ctrl-D ends the conversation. A line on a terminal has at most 1,023 bytes, which is a limit of macOS: it takes no more, not even Enter, until some of the line is deleted. From a pipe, lines can be longer.
 
@@ -53,6 +56,7 @@ A question, its answer, and what came before have at most 128,000 tokens togethe
 | `src/experts.blood` | The mixture of experts, with Metal functions between the packed products |
 | `src/mix.blood` | The depth mix, the norms, and the blend with a message, as Metal functions |
 | `src/chat.blood` | The chat format and the command `chat` |
+| `src/sampler.blood` | Draws the next token |
 | `src/tokenizer.blood` | Text to tokens and back |
 | `src/unicode.blood` | The classes of characters, written by `check/unicode.py` |
 | `src/check.blood` | The check of the whole model |

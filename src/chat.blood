@@ -7,6 +7,9 @@ priv const ROOM: u64 = 128_000
 /// The most tokens of an answer unless -n is given. The thinking counts too.
 priv const ANSWER: u64 = 8192
 
+/// The temperature unless --temp is given, from generation_config.json of the model. It names no top-p.
+priv const TEMP: f32 = 1.0f32
+
 /// The numbers that the template has for the names.
 priv fn effort_number(name: str) -> str fails { MlxError } {
     match name {
@@ -114,7 +117,7 @@ priv fn interrupted(w: Option<std.sys.SignalWatcher>) -> bool needs { std.sys.Si
 priv struct Reply { wait: Vec<u32>, said: bool, ended: bool, stopped: bool }
 
 /// Reads `ids`, in which the question begins at token `question`, and writes the answer with its times.
-priv fn respond(m: Model, mut s: Stream, tok: Tokenizer, ids: [u32], question: u64, limit: u64, w: Option<std.sys.SignalWatcher>) -> Reply needs { Mlx, std.sys.Fs, std.sys.Stdio, std.sys.Signals } fails { MlxError } {
+priv fn respond(m: Model, mut s: Stream, tok: Tokenizer, ids: [u32], question: u64, limit: u64, mut by: Sampler, w: Option<std.sys.SignalWatcher>) -> Reply needs { Mlx, std.sys.Fs, std.sys.Stdio, std.sys.Signals } fails { MlxError } {
     let dim = std.sys.Stdio.is_tty(2)
     let answer = Answer.new(tok)?
     let t0 = std.perf.now_ns()
@@ -134,7 +137,7 @@ priv fn respond(m: Model, mut s: Stream, tok: Tokenizer, ids: [u32], question: u
     let ended = false
     let stopped = false
     while made < limit && !ended && !stopped {
-        let id = pick_next(m, mut s, next)?
+        let id = pick_next(m, mut s, next, mut by)?
         if made == 0 { t1 = std.perf.now_ns() }
         made += 1
         next = [id]
@@ -219,7 +222,7 @@ priv fn next_question(mut l: Lines, w: Option<std.sys.SignalWatcher>) -> Option<
 }
 
 /// Answers every line of stdin, with the questions and answers before it in the caches.
-priv fn converse(m: Model, tok: Tokenizer, start: Vec<u32>, limit: u64, w: Option<std.sys.SignalWatcher>) needs { Mlx, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.sys.Poll } fails { MlxError } {
+priv fn converse(m: Model, tok: Tokenizer, start: Vec<u32>, limit: u64, mut by: Sampler, w: Option<std.sys.SignalWatcher>) needs { Mlx, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.sys.Poll } fails { MlxError } {
     let s = Stream.new()
     let wait = start.clone()
     let lines = Lines.new()
@@ -235,7 +238,7 @@ priv fn converse(m: Model, tok: Tokenizer, start: Vec<u32>, limit: u64, w: Optio
         }
         let wanted = if limit == 0 { ANSWER } else { limit }
         let most = std.num.min(wanted, ROOM - used)
-        let r = respond(m, mut s, tok, ids, wait.len(), most, w)?
+        let r = respond(m, mut s, tok, ids, wait.len(), most, mut by, w)?
         if !r.ended && !r.stopped { note(if most < wanted { "[cut off, the conversation is full with $ROOM tokens]\n" } else { "[cut off at the limit of $most tokens, see -n]\n" }) }
         wait = r.wait
         note("\n")
@@ -243,13 +246,25 @@ priv fn converse(m: Model, tok: Tokenizer, start: Vec<u32>, limit: u64, w: Optio
     if w is .Some(_) { note("\n") }
 }
 
+priv fn decimal(text: str) -> f32 fails { MlxError } {
+    try { std.num.parse_f32(text)? } catch { std.Malformed { .. } => fail MlxError { message: "$text is not a number" } }
+}
+/// Short enough to type again.
+priv fn random_seed() -> u64 needs { std.sys.Random } fails { MlxError } {
+    let b = try { std.sys.Random.bytes(4)? } catch { std.os.Errno { .. } => fail MlxError { message: "the system gives no random numbers" } }
+    word(b, 0).to_u64()
+}
+
 priv fn is_option(text: str) -> bool { text == "-n" || (text.starts_with("--") && !text.contains(" ")) }
 
 /// `args` is DIR TEXT, and then the options. Without TEXT, it is a conversation.
-pub fn chat(args: [str]) needs { Mlx, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.sys.Poll } fails { MlxError } {
+pub fn chat(args: [str]) needs { Mlx, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.sys.Poll } fails { MlxError } {
     let system = ""
     let effort = "none"
     let limit: u64 = 0
+    let temp = TEMP
+    let top_p = 1.0f32
+    let seed: Option<u64> = .None
     let many = args.len() == 1 || is_option(args[1])
     let i: u64 = if many { 1 } else { 2 }
     while i < args.len() {
@@ -262,7 +277,17 @@ pub fn chat(args: [str]) needs { Mlx, std.sys.Fs, std.sys.Stdio, std.sys.Signals
             }
             "--system" => { system = value }
             "--effort" => { effort = value }
-            _ => fail MlxError { message: "unknown option ${args[i]}, use -n N, --system TEXT, or --effort NAME" }
+            "--temp" => {
+                temp = decimal(value)?
+                // Colder than this is the most likely token anyway, and the division could leave the range of a f32.
+                if !(temp == 0.0f32 || (temp >= 0.01f32 && temp <= 100.0f32)) { fail MlxError { message: "--temp must be 0, or from 0.01 to 100" } }
+            }
+            "--top-p" => {
+                top_p = decimal(value)?
+                if !(top_p > 0.0f32 && top_p <= 1.0f32) { fail MlxError { message: "--top-p must be above 0 and at most 1" } }
+            }
+            "--seed" => { seed = .Some(number(value)?) }
+            _ => fail MlxError { message: "unknown option ${args[i]}, use -n N, --system TEXT, --effort NAME, --temp T, --top-p P, or --seed N" }
         }
         i += 2
     }
@@ -272,16 +297,19 @@ pub fn chat(args: [str]) needs { Mlx, std.sys.Fs, std.sys.Stdio, std.sys.Signals
     let ids = start.clone()
     if !many { chat_ask(tok, if args[1] == "-" { read_stdin()? } else { args[1].clone() }, mut ids)? }
     if ids.len() >= ROOM || limit > ROOM - ids.len() { fail MlxError { message: "the question has ${ids.len()} tokens, and with the answer more than $ROOM are not supported" } }
+    let start_at = seed ?? random_seed()?
+    if temp > 0.0f32 && seed is .None { note("[seed $start_at]\n") }
+    let by = Sampler.new(temp, top_p, start_at)
     let m = Model.open(Weights.open(args[0])?)?
     // Only a conversation on a terminal goes on after Ctrl-C. Otherwise it ends the program as usual.
     let w: Option<std.sys.SignalWatcher> = if many && std.sys.Stdio.is_tty(0) {
         try { .Some(std.sys.Signals.open([std.sys.Signal.Int])?) } catch { std.sys.IoError { .. } => fail MlxError { message: "cannot watch for Ctrl-C" } }
     } else { .None }
     defer { if move w is .Some(x) { let _ = try std.sys.Signals.close(move x) } }
-    if many { return converse(m, tok, start, limit, w)? }
+    if many { return converse(m, tok, start, limit, mut by, w)? }
     if limit == 0 { limit = std.num.min(ANSWER, ROOM - ids.len()) }
     let s = Stream.new()
-    let r = respond(m, mut s, tok, ids, start.len(), limit, w)?
+    let r = respond(m, mut s, tok, ids, start.len(), limit, mut by, w)?
     if !r.ended && !r.said { fail MlxError { message: "the limit of $limit tokens came before the answer, see -n" } }
     if !r.ended { note("[cut off at the limit of $limit tokens, see -n]\n") }
 }

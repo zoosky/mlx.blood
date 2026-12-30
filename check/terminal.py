@@ -13,7 +13,7 @@ B, M = sys.argv[1:]
 class T:
     def __init__(s, *a):
         s.pid, s.fd = pty.fork()
-        if s.pid == 0: os.execv(B, [B, "chat", M, *a])
+        if s.pid == 0: os.execv(B, [B, "chat", M, "--temp", "0", *a])
         s.buf = ""; s.t = time.time()
     def until(s, want, limit=40):
         end = time.time() + limit; start = len(s.buf)

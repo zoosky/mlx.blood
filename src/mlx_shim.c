@@ -132,6 +132,7 @@ uint64_t mp_axis(uint32_t op, uint64_t a, int32_t axis, bool keep) {
         case 3: RET(mlx_softmax_axis(&r, at(a), axis, true, gpu));
         case 4: RET(mlx_argmax_axis(&r, at(a), axis, keep, gpu));
         case 5: RET(mlx_argsort_axis(&r, at(a), axis, gpu));
+        case 6: RET(mlx_cumsum_axis(&r, at(a), axis, false, true, (mlx_optional_dtype){0}, gpu));
         default: BAD("mp_axis: unknown operation");
     }
 }

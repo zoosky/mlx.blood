@@ -2,7 +2,7 @@ Package {
     name: "mlx"
     src: "."
     entry: "mlx.main"
-    caps: [.Env, .Fs, .Process, .Stdio]
+    caps: [.Env, .Fs, .Process, .Random, .Stdio]
     ffi: Ffi {
         symbols: ["mp_*"]
         macos: Link {

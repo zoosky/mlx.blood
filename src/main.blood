@@ -1,8 +1,10 @@
 /// Inkling 2 Mini on Apple Silicon through MLX's C API. The gates are those of the experiment that this began as, see README.md.
 ///   mlx-blood chat DIR [TEXT] [-n N] [--system TEXT] [--effort none|minimal|low|medium|high|xhigh|max]
+///                      [--temp T] [--top-p P] [--seed N]
 ///                      the answer to TEXT, or to stdin if that is -. The answer goes to stdout as it is made, the thinking of the
 ///                      model and the times go to stderr. Without -n, it ends after 8,192 tokens.
 ///                      Without TEXT, every line of stdin is a question of one conversation.
+///                      Tokens are drawn with temperature 1 unless --temp is given. With --temp 0, it is always the most likely one.
 ///   mlx-blood tokenize DIR TEXTS [chat]
 ///                      the tokens of every text in the JSON list TEXTS, with chat as a question
 ///   mlx-blood bridge       gate 1: a matrix product on the GPU against the CPU
@@ -162,12 +164,10 @@ pub fn read_prompt(m: Model, mut s: Stream, ids: [u32]) -> Vec<u32> needs { Mlx,
     for i in 0u64..last / CHUNK { advance(m, mut s, ids[i * CHUNK..(i + 1) * CHUNK], false, "")?.free() }
     ids[last..ids.len()].to_vec()
 }
-/// Runs `ids` and returns the most likely token after them.
-pub fn pick_next(m: Model, mut s: Stream, ids: [u32]) -> u32 needs { Mlx, std.sys.Fs } fails { MlxError } {
+/// Runs `ids` and chooses the token after them.
+pub fn pick_next(m: Model, mut s: Stream, ids: [u32], mut by: Sampler) -> u32 needs { Mlx, std.sys.Fs } fails { MlxError } {
     let logits = advance(m, mut s, ids, false, "")?
-    let mark = mlx_mark()
-    let id = logits.argmax_last().words(1)?[0]
-    mlx_release(mark)
+    let id = by.next(logits)?
     logits.free()
     id
 }
@@ -177,13 +177,14 @@ priv fn generate(dir: str, ids: [u32], count: u64, plain: bool) needs { Mlx, std
     let m = Model.open(Weights.open(dir)?)?
     let s = Stream.new()
     s.plain = plain
+    let by = Sampler.new(0.0f32, 1.0f32, 0)
     let t1 = std.perf.now_ns()
     say("load ${ms(t0, t1)} ms, ${mlx_active() / 1_000_000} MB")?
     let made: Vec<u32> = []
     let next = read_prompt(m, mut s, ids)?
     let t2 = t1
     while made.len() < count {
-        let id = pick_next(m, mut s, next)?
+        let id = pick_next(m, mut s, next, mut by)?
         if made.len() == 0 { t2 = std.perf.now_ns() }
         made.push(id)
         if id == 200006 { break }
@@ -197,7 +198,7 @@ priv fn generate(dir: str, ids: [u32], count: u64, plain: bool) needs { Mlx, std
     say(list(made))?
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Signals, std.sys.Poll } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Signals, std.sys.Poll } {
     let args = std.os.args()
     provide { Mlx } {
         try {
@@ -219,7 +220,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Sign
                 "visits" if args.len() >= 4 => visits(args[1], args[2], number(args[3])?, args.len() > 4 && args[4] == "plain", args.len() > 5 && args[5] == "precise")?
                 "inputs" if args.len() == 3 => inputs(args[1], number(args[2])?)?
                 "generate" if args.len() >= 4 => generate(args[1], read_ids(args[2])?, number(args[3])?, args.len() > 4 && args[4] == "plain")?
-                _ => fail MlxError { message: "usage: mlx-blood chat DIR [TEXT] [-n N] [--system TEXT] [--effort NAME] | tokenize DIR TEXTS [chat] | bridge | decode DIR | check DIR [FROM] | compare DIR FILE [plain] | trace DIR IDS OUT [plain] [SPLIT] | visits DIR REF T [plain [precise]] | inputs REF T | generate DIR IDS N [plain]" }
+                _ => fail MlxError { message: "usage: mlx-blood chat DIR [TEXT] [-n N] [--system TEXT] [--effort NAME] [--temp T] [--top-p P] [--seed N] | tokenize DIR TEXTS [chat] | bridge | decode DIR | check DIR [FROM] | compare DIR FILE [plain] | trace DIR IDS OUT [plain] [SPLIT] | visits DIR REF T [plain [precise]] | inputs REF T | generate DIR IDS N [plain]" }
             }
             0
         } catch {

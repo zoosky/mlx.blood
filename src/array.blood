@@ -142,6 +142,8 @@ pub fn Arr.lse_last(a: Arr) -> Arr needs { Mlx } { ax(2, a, -1, true) }
 pub fn Arr.softmax_last(a: Arr) -> Arr needs { Mlx } { ax(3, a, -1, false) }
 pub fn Arr.argmax_last(a: Arr) -> Arr needs { Mlx } { ax(4, a, -1, false) }
 pub fn Arr.argsort_last(a: Arr) -> Arr needs { Mlx } { ax(5, a, -1, false) }
+/// Every value plus those before it.
+pub fn Arr.cumsum_last(a: Arr) -> Arr needs { Mlx } { ax(6, a, -1, false) }
 /// The sum over an axis, which goes away.
 pub fn Arr.sum(a: Arr, axis: i32) -> Arr needs { Mlx } { ax(0, a, axis, false) }
 

@@ -1,0 +1,34 @@
+/// Draws the next token by its probability, on the GPU, as `transformers` does: first the temperature, then top-p.
+namespace mlx
+
+/// A `temp` of 0 takes the most likely token. A `top_p` of 1 keeps every token.
+pub struct Sampler { pub temp: f32, pub top_p: f32, rng: std.rand.Rng }
+
+pub fn Sampler.new(temp: f32, top_p: f32, seed: u64) -> Sampler { Sampler { temp, top_p, rng: std.rand.seeded(seed) } }
+
+/// A number from 0 up to but not 1, in steps of 2^-23. With finer steps, its product with a total could round up to that total.
+pub fn Sampler.unit(mut s: Sampler) -> f32 { (s.rng.next() >> 41).to_f32() * std.f32.exp2(-23.0f32) }
+
+/// The token at the place `u` of the summed probabilities, for every row of `u`, which has one column. `logits` has one row.
+pub fn draw(logits: Arr, temp: f32, top_p: f32, u: Arr) -> Arr needs { Mlx } {
+    let p = logits.scale(1.0f32 / temp).softmax_last()
+    if top_p >= 1.0f32 {
+        let sums = p.cumsum_last()
+        return sums.le(u.mul(sums.max_last())).to(U32).sum_last()
+    }
+    // The most likely tokens, up to and with the one that reaches top_p.
+    let order = p.neg().argsort_last()
+    let sorted = p.take_along(order, -1)
+    let sums = sorted.cumsum_last()
+    let kept = pick(sums.sub(sorted).lt(num(top_p)), sums, num(0.0f32)).max_last()
+    let at = sums.le(u.mul(kept)).to(U32).sum_last()
+    order.reshape([-1]).take(at, 0)
+}
+
+pub fn Sampler.next(mut s: Sampler, logits: Arr) -> u32 needs { Mlx } fails { MlxError } {
+    let mark = mlx_mark()
+    let one = if s.temp == 0.0f32 { logits.argmax_last() } else { draw(logits.reshape([1, -1]), s.temp, s.top_p, Arr.of_f32([s.unit()], [1, 1])) }
+    let id = one.words(1)?[0]
+    mlx_release(mark)
+    id
+}
