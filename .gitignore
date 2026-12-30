@@ -1,6 +1,7 @@
 # Build outputs
 .blood/
 /mlx-blood
+/mlx-blood-server
 *.o
 
 # Work directory of the checks

@@ -2,7 +2,7 @@
 
 Runs Inkling 2 Mini on Apple Silicon. The model is written in [Blood](https://github.com/anomalyco/blood) as array operations, and [MLX](https://github.com/ml-explore/mlx) runs them on the GPU through its C API.
 
-It is an early version, and it has no server.
+It is an early version. `mlx-blood` answers in the terminal, and `mlx-blood-server` serves other programs on this Mac.
 
 ## Build
 
@@ -10,10 +10,11 @@ Needs a Mac with Apple Silicon, Blood 0.0.26, and Homebrew. The program takes ab
 
 ```sh
 brew install mlx-c
-blood build mlx.main --release -o mlx-blood
+blood build mlx_cli.main --release -o mlx-blood
+blood build mlx_server.main --release -o mlx-blood-server
 ./mlx-blood bridge    # a matrix product on the GPU against the CPU
 blood test            # needs the GPU, but no model
-./mlx-blood check $M  # the whole model against stored results of the reference, in 22 seconds. M is explained below
+./mlx-blood check $M  # the whole model against stored results of the reference, in less than a minute. M is explained below
 ```
 
 `src/package.blood` expects Homebrew in `/opt/homebrew`.
@@ -43,6 +44,23 @@ In a conversation, the model sees the questions and answers before. Enter sends 
 
 A question, its answer, and what came before have at most 128,000 tokens together. Reading that many takes over 9 minutes, and 32,000 take 47 seconds. All commands are listed at the top of `src/main.blood`.
 
+## Server
+
+```sh
+./mlx-blood-server $M                                # http://127.0.0.1:8090/v1, until Ctrl-C
+curl http://127.0.0.1:8090/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"messages": [{"role": "user", "content": "Name three rivers in India."}]}'
+```
+
+It has the chat interface of OpenAI, whole and streamed, for programs on this Mac only. A program needs the address with `/v1` and any key. The answers come one after another, and other requests wait in line. When a program sends a conversation again with one more question, only the new part is read.
+
+| Option | Meaning |
+| --- | --- |
+| `--port N` | 8090 if not given |
+| `--effort NAME` | How much the model thinks when a request has no `reasoning_effort`. `none` if not given |
+
+The thinking comes in `reasoning_content`. Tools are not supported yet. What would change the answer and is not supported, such as `n` or `response_format`, gets an error. Unknown fields are ignored. It takes as much memory as `mlx-blood`, and up to 0.7 GB for its places to go on from, so do not run both next to other large models.
+
 ## Source
 
 | File | Content |
@@ -58,8 +76,10 @@ A question, its answer, and what came before have at most 128,000 tokens togethe
 | `src/chat.blood` | The chat format and the command `chat` |
 | `src/editor.blood` | The editor for the questions on a terminal |
 | `src/sampler.blood` | Draws the next token |
-| `src/request.blood` | The messages and tools of a request in the format of OpenAI, as tokens. For the server, which is not there yet |
-| `src/session.blood` | Saved points in a conversation, to go on from. For the server too |
+| `src/request.blood` | The messages and tools of a request in the format of OpenAI, as tokens |
+| `src/session.blood` | Saved points in a conversation, to go on from |
+| `cli/` | The program `mlx-blood`, which has no right to the network |
+| `server/` | The program `mlx-blood-server` |
 | `src/tokenizer.blood` | Text to tokens and back |
 | `src/unicode.blood` | The classes of characters, written by `check/unicode.py` |
 | `src/check.blood` | The check of the whole model |

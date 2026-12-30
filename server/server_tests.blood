@@ -1,0 +1,118 @@
+/// The parts of the server that need no model. check/server.py tests the whole program.
+namespace mlx_server
+
+priv fn marks() -> mlx.Tokenizer {
+    mlx.Tokenizer.of([], ["<|message_user|>", "<|message_model|>", "<|message_system|>", "<|message_tool|>", "<|content_text|>", "<|content_thinking|>", "<|content_xml|>", "<|content_invoke_tool_json|>", "<|end_message|>", "<|content_model_end_sampling|>"])
+}
+priv fn ask_with(more: str) -> Ask fails { Refused } { ask_of(marks(), std.bytes.of_str("{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}]$more}"), "none")? }
+priv fn refusal_of(more: str) -> str {
+    try {
+        let _ = ask_with(more)?
+        "accepted"
+    } catch { Refused { message, .. } => message }
+}
+
+test "a stop text is found however the answer is cut" {
+    let letters: Vec<str> = ["a", "b", " ", "é", " ", "E", "N", "D", "E", " ", "u"]
+    for cut in 1u64..6 {
+        let s = Stops.new(["ENDE", "\u{e8}", "DEx"])
+        let out = ""
+        let piece = ""
+        for i in 0u64..letters.len() {
+            piece.push(letters[i])
+            if i % cut == 0 {
+                out.push(s.push(piece))
+                piece = ""
+            }
+        }
+        out.push(s.push(piece))
+        out.push(s.finish())
+        assert out == "ab é "
+        assert s.hit
+    }
+    // What only began like one comes later, and the first of two counts.
+    let s = Stops.new(["END", "xy"])
+    assert s.push("an E") == "an "
+    assert s.push("N") == ""
+    assert s.push("a x") == "ENa "
+    assert s.finish() == "x"
+    let t = Stops.new(["cd", "b"])
+    assert t.push("abcd") == "a"
+    let none = Stops.new([])
+    assert none.push("all") == "all"
+}
+
+test "a request without fields gets the defaults" {
+    let a = ask_with("")?
+    assert a.temp == mlx.TEMP && a.top_p == 1.0f32 && a.seed is .None && a.stops.is_empty() && !a.stream && !a.usage
+    assert a.limit == mlx.ROOM - a.prompt.len()
+}
+test "the fields of a request" {
+    let a = ask_with(r#","temperature":0.5,"top_p":0.9,"seed":7,"stop":["a","","b"],"stream":true,"stream_options":{"include_usage":true},"max_tokens":9,"n":1,"tools":[],"logprobs":false,"response_format":{"type":"text"},"user":"me","frequency_penalty":0"#)?
+    assert a.temp == 0.5f32 && a.top_p == 0.9f32 && a.seed == .Some(7) && a.stops == ["a", "b"] && a.stream && a.usage && a.limit == 9
+    assert ask_with(r#","max_tokens":9,"max_completion_tokens":5"#)?.limit == 5
+    assert ask_with(r#","seed":-1"#)?.seed == .Some(std.u64.MAX)
+    assert ask_with(r#","seed":-9223372036854775808"#)?.seed == .Some(9223372036854775808)
+    assert ask_with(r#","temperature":0.001"#)?.temp == 0.0f32
+    let b = ask_with(r#","top_p":0"#)?
+    assert b.temp == 0.0f32 && b.top_p == 1.0f32
+    // The effort of the request goes before that of the server.
+    assert ask_with(r#","reasoning_effort":"high""#)?.prompt != a.prompt
+    assert ask_with(r#","reasoning_effort":null"#)?.prompt == a.prompt
+}
+test "what is not supported is refused" {
+    let cases: Vec<(str, str)> = [
+        (r#","n":2"#, "n above 1 is not supported"),
+        (r#","n":-1"#, "n must be a whole number of 1 or more"),
+        (r#","max_tokens":0"#, "max_tokens must be a whole number of 1 or more"),
+        (r#","max_tokens":1.5"#, "max_tokens must be a whole number of 1 or more"),
+        (r#","temperature":"hot""#, "temperature must be a number"),
+        (r#","temperature":-1"#, "temperature must be from 0.0 to 100.0"),
+        (r#","top_p":1.1"#, "top_p must be from 0.0 to 1.0"),
+        (r#","seed":1.5"#, "seed must be a whole number"),
+        (r#","stream":"yes""#, "stream must be true or false"),
+        (r#","stop":5"#, "stop must be a string or a list of up to 16 strings"),
+        (r#","stop":[5]"#, "stop must hold only strings"),
+        (r#","logprobs":true"#, "logprobs are not supported"),
+        (r#","presence_penalty":0.5"#, "presence_penalty is not supported"),
+        (r#","logit_bias":{"5":1}"#, "logit_bias is not supported"),
+        (r#","response_format":{"type":"json_object"}"#, "a response_format other than text is not supported"),
+        (r#","tools":[{}]"#, "tools are not supported yet"),
+        (r#","reasoning_effort":"lots""#, "unknown effort lots, use none, minimal, low, medium, high, xhigh, or max"),
+    ]
+    for c in cases { assert refusal_of(c.0) == c.1 }
+    for body in ["", "{", "[]", "7", "{} x"] { assert (try ask_of(marks(), std.bytes.of_str(body), "none")).is_err() }
+}
+
+test "a stream and a whole answer in the format of OpenAI" {
+    let r = Reply.new("a", 5, false, false, 10)
+    r.think("Hm")
+    r.say("one \"")
+    r.say("two\"")
+    r.made = 4
+    r.end("stop")
+    let v = std.json.Value.parse_bytes(r.out.view_of())?
+    assert v.get("choices")?.at(0)?.get("message")?.encode() == r#"{"role":"assistant","content":"one \"two\"","reasoning_content":"Hm"}"#
+    assert v.get("usage")?.get("total_tokens")?.as_u64() == .Some(14)
+    let s = Reply.new("a", 5, true, true, 10)
+    s.say("one")
+    s.say("")
+    s.end("length")
+    let text = std.text.from_utf8_slice(s.out.view_of())?
+    let parts: Vec<str> = [p.clone() for p in text.trim().split("\n\n")]
+    // The role, the text, the reason, the usage, and the end.
+    assert parts.len() == 5
+    assert parts[4] == "data: [DONE]"
+    for i in 0u64..4 { assert std.json.Value.parse(parts[i][6..parts[i].len()])?.is_object() }
+}
+
+test "only programs on this computer get in" {
+    let kind = "application/json; charset=utf-8"
+    assert refuse(8090, "127.0.0.1:8090", .None, true, kind) is .None
+    assert refuse(8090, "LocalHost:8090", .None, false, "") is .None
+    let cases: Vec<(str, Option<str>, str, u16)> = [
+        ("evil.example:8090", .None, "application/json", 403), ("127.0.0.1", .None, "application/json", 403), ("", .None, "application/json", 403), ("127.0.0.1:8090", .Some("http://localhost:3000"), "application/json", 403),
+        ("127.0.0.1:8090", .Some("null"), "application/json", 403), ("127.0.0.1:8090", .None, "text/plain", 415), ("127.0.0.1:8090", .None, "", 415),
+    ]
+    for c in cases { assert (refuse(8090, c.0, c.1, true, c.2) ?? Refused { status: 0, message: "" }).status == c.3 }
+}

@@ -15,11 +15,13 @@ Use the words of `specs/content/glossary/terms/`. After work on a feature, recor
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
 blood check
-blood build mlx.main --release -o mlx-blood
+blood build mlx_cli.main --release -o mlx-blood
+blood build mlx_server.main --release -o mlx-blood-server
 ./mlx-blood chat $M "Question"      # answer on stdout, thinking and times on stderr
 ./mlx-blood bridge                  # needs no model
 blood test                          # needs the GPU, no model
-./mlx-blood check $M                # the whole model against stored results, 22 seconds; M is the snapshot directory
+./mlx-blood check $M                # the whole model against stored results, 40 seconds; M is the snapshot directory
+work/ref/bin/python check/server.py $M   # the server from outside, see check/README.md
 cd specs && accent validate         # after changes to the specs
 cd specs && accent serve            # https://127.0.0.1:4431
 cd specs && accent new --path content/features feature "Title"   # also bug, epic, decision, glossary; see accent new --help

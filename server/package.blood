@@ -1,0 +1,13 @@
+/// The program `mlx-blood-server`. It is a package of its own, so that `mlx-blood` needs no right to the network.
+/// The empty `ffi` block is needed: without it Blood refuses a layer that uses the GPU.
+Package {
+    name: "mlx_server"
+    src: "."
+    entry: "mlx_server.main"
+    ffi: Ffi { symbols: [] }
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    deps: [
+        Dep { name: "mlx", caps: [.Env, .Fs, .Process, .Random, .Stdio, .Tty], allow_ffi: true }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

@@ -91,6 +91,15 @@ work/ref/bin/python check/fuzz_tokens.py $M 0 work    # random texts, 10 seconds
 python3 check/terminal.py ./mlx-blood $M      # with 1, 2, 3, or 4 at the end, only that part
 ```
 
+## The server
+
+`server.py` starts `mlx-blood-server` on a free port and uses it with the `openai` package and with plain connections: answers, a conversation, a long text, wrong requests, several requests at once, closed connections, and the speed next to `chat`.
+
+```sh
+uv pip install --python work/ref/bin/python openai==3.77.0
+work/ref/bin/python check/server.py $M        # or only some parts: answers talk long errors line speed
+```
+
 ## GPU time
 
 `gpu_time.m` records the GPU times of every Metal command buffer and the functions in it. It needs no Xcode. The first run shows how long the GPU is busy per token. The second one puts every function into a buffer of its own, which is slower but gives a time for each. Dependent functions do not overlap there, so their sum is a little larger.

@@ -2,7 +2,7 @@
 
 ## llama.blood
 
-The model in `src/model.blood` follows the CUDA kernels of [llama.blood](https://github.com/Heman10x-NGU/llama.blood), and `src/weights.blood` follows its safetensors reader. `src/tokenizer.blood` and `src/chat.blood` are adapted from its tokenizer and its chat format, and the checks of fields in `src/request.blood` from its server. Its license:
+The model in `src/model.blood` follows the CUDA kernels of [llama.blood](https://github.com/Heman10x-NGU/llama.blood), and `src/weights.blood` follows its safetensors reader. `src/tokenizer.blood` and `src/chat.blood` are adapted from its tokenizer and its chat format, and the checks of fields in `src/request.blood` and parts of `server/` from its server. Its license:
 
 ```
 MIT License

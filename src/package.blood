@@ -1,7 +1,6 @@
 Package {
     name: "mlx"
     src: "."
-    entry: "mlx.main"
     caps: [.Env, .Fs, .Process, .Random, .Stdio, .Tty]
     ffi: Ffi {
         symbols: ["mp_*"]

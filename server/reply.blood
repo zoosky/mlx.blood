@@ -1,0 +1,95 @@
+/// What goes back to the program, in the format of OpenAI. Adapted from reply.blood and api_openai.blood of the server of llama.blood.
+namespace mlx_server
+
+pub const MODEL: str = "inkling-2-mini"
+
+pub fn quote(s: str) -> str { std.json.encode<str>(s) }
+
+pub fn error_json(status: u16, message: str, code: str) -> str {
+    "{\"error\":{\"message\":${quote(message)},\"type\":\"${if status >= 500 { "server_error" } else { "invalid_request_error" }}\",\"param\":null,\"code\":${if code == "" { "null" } else { quote(code) }}}}"
+}
+
+/// Looks for the stop texts of a request. One can span several tokens, so the beginning of one waits until it is decided.
+pub struct Stops { list: Vec<str>, held: str, pub hit: bool }
+
+pub fn Stops.new(list: Vec<str>) -> Stops { Stops { list: list.clone(), held: "", hit: false } }
+
+/// How many bytes at the end of `s` could begin `mark`, without being all of it. By bytes, because a part of a character is no text.
+priv fn begun(s: str, mark: str) -> u64 {
+    let k = std.num.min(s.len(), mark.len() - 1)
+    while k > 0 {
+        let i: u64 = 0
+        while i < k && s.byte(s.len() - k + i) == mark.byte(i) { i += 1 }
+        if i == k { break }
+        k -= 1
+    }
+    k
+}
+/// Adds a piece of the answer, and returns what can go out. After a stop text, that is nothing.
+pub fn Stops.push(mut f: Stops, text: str) -> str {
+    if f.hit { return "" }
+    f.held.push(text)
+    let at = f.held.len()
+    let keep: u64 = 0
+    for s in f.list {
+        let i = f.held.find(s) ?? at
+        if i < at {
+            at = i
+            f.hit = true
+        }
+        keep = std.num.max(keep, begun(f.held, s))
+    }
+    let end = if f.hit { at } else { at - keep }
+    let out = f.held[0..end].clone()
+    f.held = if f.hit { "" } else { f.held[end..f.held.len()].clone() }
+    out
+}
+pub fn Stops.finish(mut f: Stops) -> str { std.mem.take(mut f.held) }
+
+/// An answer on its way out. `out` has the bytes that are not sent yet.
+pub struct Reply {
+    pub id: str
+    pub created: i64
+    pub stream: bool
+    pub usage: bool
+    pub asked: u64
+    /// How many of those were in the caches.
+    pub cached: u64
+    pub made: u64
+    text: str
+    thought: str
+    pub out: std.bytes.Bytes
+}
+
+pub fn Reply.new(id: str, created: i64, stream: bool, usage: bool, asked: u64) -> Reply {
+    let r = Reply { id: id.clone(), created, stream, usage, asked, cached: 0, made: 0, text: "", thought: "", out: std.bytes.Bytes.new() }
+    if stream { r.delta("{\"role\":\"assistant\",\"content\":\"\"}") }
+    r
+}
+
+priv fn Reply.chunk(mut r: Reply, choices: str, usage: str) {
+    r.out.push_str("data: {\"id\":\"${r.id}\",\"object\":\"chat.completion.chunk\",\"created\":${r.created},\"model\":\"$MODEL\",\"choices\":[$choices],\"usage\":$usage}\n\n")
+}
+priv fn Reply.delta(mut r: Reply, delta: str) { r.chunk("{\"index\":0,\"delta\":$delta,\"logprobs\":null,\"finish_reason\":null}", "null") }
+
+pub fn Reply.say(mut r: Reply, text: str) {
+    if text == "" { return }
+    if r.stream { r.delta("{\"content\":${quote(text)}}") } else { r.text.push(text) }
+}
+pub fn Reply.think(mut r: Reply, text: str) {
+    if text == "" { return }
+    if r.stream { r.delta("{\"reasoning_content\":${quote(text)}}") } else { r.thought.push(text) }
+}
+
+/// Ends the answer. `reason` is stop or length.
+pub fn Reply.end(mut r: Reply, reason: str) {
+    let usage = "{\"prompt_tokens\":${r.asked},\"completion_tokens\":${r.made},\"total_tokens\":${r.asked + r.made},\"prompt_tokens_details\":{\"cached_tokens\":${r.cached}}}"
+    if r.stream {
+        r.chunk("{\"index\":0,\"delta\":{},\"logprobs\":null,\"finish_reason\":\"$reason\"}", "null")
+        if r.usage { r.chunk("", usage) }
+        r.out.push_str("data: [DONE]\n\n")
+        return
+    }
+    let thought = if r.thought == "" { "" } else { ",\"reasoning_content\":${quote(r.thought)}" }
+    r.out.push_str("{\"id\":\"${r.id}\",\"object\":\"chat.completion\",\"created\":${r.created},\"model\":\"$MODEL\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":${quote(r.text)}$thought},\"logprobs\":null,\"finish_reason\":\"$reason\"}],\"usage\":$usage}")
+}

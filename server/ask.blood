@@ -1,0 +1,104 @@
+/// What a request asks for, besides its messages. Adapted from request.blood of the server of llama.blood.
+/// Everything here comes from another program, so nothing may index or calculate with it unchecked.
+namespace mlx_server
+
+/// A request that gets an error, with its HTTP status.
+pub struct Refused { pub status: u16, pub message: str, pub code: str = "" }
+
+pub fn bad(message: str) -> Refused { Refused { status: 400, message: message.clone() } }
+
+pub struct Ask {
+    pub prompt: Vec<u32>
+    /// The most tokens of the answer.
+    pub limit: u64
+    pub temp: f32
+    pub top_p: f32
+    /// Without one, the server draws it.
+    pub seed: Option<u64>
+    pub stops: Vec<str>
+    pub stream: bool
+    /// Sends a last chunk with the number of tokens.
+    pub usage: bool
+}
+
+priv const MAX_STOPS: u64 = 16
+
+priv fn flag(v: std.json.Value, key: str) -> bool fails { Refused } {
+    let .Some(x) = mlx.field_of(v, key) else { return false }
+    x.as_bool() ?? fail bad("$key must be true or false")
+}
+/// A whole number of 1 or more, or 0 when the field is absent.
+priv fn count(v: std.json.Value, key: str) -> u64 fails { Refused } {
+    let .Some(x) = mlx.field_of(v, key) else { return 0 }
+    let n = x.as_u64() ?? 0
+    if n == 0 { fail bad("$key must be a whole number of 1 or more") }
+    n
+}
+priv fn decimal(v: std.json.Value, key: str, dflt: f32, lo: f64, hi: f64) -> f32 fails { Refused } {
+    let .Some(x) = mlx.field_of(v, key) else { return dflt }
+    let n = x.as_f64() ?? fail bad("$key must be a number")
+    if !(n >= lo && n <= hi) { fail bad("$key must be from $lo to $hi") }
+    n.to_f32()
+}
+
+priv fn stop_list(v: std.json.Value) -> Vec<str> fails { Refused } {
+    let out: Vec<str> = []
+    let .Some(x) = mlx.field_of(v, "stop") else { return out }
+    if x.as_str() is .Some(s) {
+        if s != "" { out.push(s) }
+        return out
+    }
+    if !x.is_array() || x.len() > MAX_STOPS { fail bad("stop must be a string or a list of up to $MAX_STOPS strings") }
+    for i in 0u64..x.len() {
+        let .Some(e) = x.at_view(i) else { break }
+        let s = e.as_str() ?? fail bad("stop must hold only strings")
+        if s != "" { out.push(s) }
+    }
+    out
+}
+
+/// What would change the answer and is not there must not be left out in silence.
+priv fn refuse_unknown(v: std.json.Value) fails { Refused } {
+    if count(v, "n")? > 1 { fail bad("n above 1 is not supported") }
+    if flag(v, "logprobs")? { fail bad("logprobs are not supported") }
+    for key in ["frequency_penalty", "presence_penalty"] { if decimal(v, key, 0.0f32, -2.0f64, 2.0f64)? != 0.0f32 { fail bad("$key is not supported") } }
+    if mlx.field_of(v, "logit_bias") is .Some(b) { if b.len() > 0 { fail bad("logit_bias is not supported") } }
+    if mlx.field_of(v, "response_format") is .Some(f) {
+        let kind = mlx.text_field(f, "type") ?? ""
+        if kind != "text" { fail bad("a response_format other than text is not supported") }
+    }
+    if mlx.field_of(v, "functions") is .Some(_) { fail bad("functions are not supported, use tools") }
+    if mlx.field_of(v, "tools") is .Some(t) { if !t.is_array() || t.len() > 0 { fail bad("tools are not supported yet") } }
+}
+
+/// Checks the body of a request and makes its tokens. `effort` counts when the request names none.
+pub fn ask_of(tok: mlx.Tokenizer, body: [u8], effort: str) -> Ask fails { Refused } {
+    let v = std.json.Value.parse_bytes(body) catch { std.json.Bad { .. } => fail bad("the body is not valid JSON") }
+    if !v.is_object() { fail bad("the body must be a JSON object") }
+    refuse_unknown(v)?
+    let temp = decimal(v, "temperature", mlx.TEMP, 0.0f64, 100.0f64)?
+    let top_p = decimal(v, "top_p", 1.0f32, 0.0f64, 1.0f64)?
+    // Both ask for nothing but the most likely token, and the sampler divides by the temperature.
+    if temp < 0.01f32 || top_p == 0.0f32 {
+        temp = 0.0f32
+        top_p = 1.0f32
+    }
+    let seed: Option<u64> = .None
+    if mlx.field_of(v, "seed") is .Some(x) {
+        // A negative seed is one like any other.
+        let n = x.as_u64() ?? std.u64.MAX - (-1 - (x.as_i64() ?? fail bad("seed must be a whole number"))).to_u64()
+        seed = .Some(n)
+    }
+    let limit = count(v, "max_completion_tokens")?
+    if limit == 0 { limit = count(v, "max_tokens")? }
+    let usage = if mlx.field_of(v, "stream_options") is .Some(o) { flag(o, "include_usage")? } else { false }
+    let stops = stop_list(v)?
+    let stream = flag(v, "stream")?
+    let prompt = try {
+        let own = mlx.text_field(v, "reasoning_effort")?
+        mlx.request_ids(tok, v, if own == "" { effort } else { own })?
+    } catch { mlx.MlxError { message } => fail bad(message) }
+    if prompt.len() >= mlx.ROOM { fail Refused { status: 400, message: "the messages have ${prompt.len()} tokens, and with the answer more than ${mlx.ROOM} are not supported", code: "context_length_exceeded" } }
+    let room = mlx.ROOM - prompt.len()
+    Ask { prompt, limit: if limit == 0 { room } else { std.num.min(limit, room) }, temp, top_p, seed, stops, stream, usage }
+}

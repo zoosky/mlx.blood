@@ -11,24 +11,24 @@ lead: "Let other programs on this Mac use the model, through the chat interface 
 dependencies: ["f006", "f007"]
 acceptance:
   - text: "`mlx-blood-server MODEL_DIR` answers `POST /v1/chat/completions`, whole and streamed, and the `openai` package for Python can use it for a conversation of 3 questions."
-    done: false
+    done: true
   - text: "The tokens of a request equal those of the chat template of the model, also when it brings earlier answers without their thinking."
     done: true
   - text: "A program can offer tools, gets the calls of the model in the format of OpenAI, whole and streamed, and can send the results back. The tokens of tools, calls, and results equal those of the chat template."
     done: false
   - text: "In a conversation of 10,000 tokens, the first token after a short follow-up comes in under a second, though the program sends all of the conversation again."
-    done: false
+    done: true
   - text: "Going on from a saved point gives the same bytes as a fresh run that read in the same steps."
     done: true
   - text: "When a program closes its connection, its answer stops within a second, and the next request begins."
-    done: false
+    done: true
   - text: "Wrong requests get an error in the format of OpenAI and do not end the server. A website in a browser cannot use it."
-    done: false
+    done: true
   - text: "The speed of one answer stays within 3% of `chat`."
-    done: false
+    done: true
   - text: "`mlx-blood` itself still needs no network."
-    done: false
-file_refs: ["src/request.blood", "src/request_tests.blood", "src/session.blood", "src/session_tests.blood", "src/attn.blood", "src/model.blood", "src/check.blood", "check/texts.py"]
+    done: true
+file_refs: ["src/request.blood", "src/request_tests.blood", "src/session.blood", "src/session_tests.blood", "src/attn.blood", "src/model.blood", "src/check.blood", "check/texts.py", "check/server.py", "server/main.blood", "server/routes.blood", "server/engine.blood", "server/ask.blood", "server/reply.blood", "cli/main.blood"]
 related: ["e001", "f005", "f006", "f007"]
 ---
 
@@ -89,10 +89,10 @@ Several points of one conversation share the rows of the 8 visits, because each 
 
 1. **Done.** Requests to tokens, against the template in `transformers`, with earlier answers with and without thinking, tools, calls, and results. No network.
 2. **Done.** Saved points in the caches. A test compares continuing from one with a fresh start.
-3. The server for one request, whole and streamed, and its errors.
+3. **Done.** The server for one request, whole and streamed, and its errors.
 4. Tool calls in the answer, whole and streamed.
-5. The line of requests, closed connections, and Ctrl-C.
-6. A test with the `openai` package, and the measurements.
+5. **Done**, together with step 3. The line of requests, closed connections, and Ctrl-C.
+6. **Done** for what is there. A test with the `openai` package, and the measurements.
 
 Step 2 is useful without the rest: `chat` could take back a question.
 
@@ -106,6 +106,29 @@ Measured on 2026-12-30:
 - **Time:** after 10,100 tokens, saving takes 13 ms, and going back and reading 30 new tokens 0.14 s. Reading 10,000 tokens takes 10.5 s. Saving does not slow down the tokens after it. In 100 rounds of saving at a new place and going back, with the last 2 points kept, the memory stays the same.
 
 **The answer on a fresh server is another one.** The first plan asked for equal answers with temperature 0. That is not possible, and the saved points are not the reason. In 6 positions of a text, the continued answer equalled a fresh one for 0 to 19 tokens and then took another way. Two fresh starts that read the text in other steps equalled each other for 0 to 8. The last digits depend on the size of the steps, see [F006](/features/f006-conversations), and one close choice is enough. To get equal answers, both would have to read in the same steps: end one after each question, and always go back to the point, also when a request agrees with all of the caches. That was not tried, and it would cost time in conversations with many turns.
+
+## Results of steps 3, 5, and 6
+
+Measured on 2026-12-30 with `check/server.py`, which uses the package `openai` 3.77.0. Other builds were running on the Mac.
+
+- **Answers:** with temperature 0, the server gives the text that `chat` gives, whole and as a stream. A conversation of 3 questions works, without the thinking in what the program sends back. Each question goes on from the point before.
+- **Long conversations:** the first piece of a follow-up comes 0.27 s after the request, with 11,211 tokens before it.
+- **Speed:** 42.8 tokens per second, and `chat` 43.3, each the best of 3 runs. One of the 3 runs of the server was at 29.8, while the load of the Mac was at 15.
+- **Line:** 6 requests at once get their own answers one after another. After a program closes its connection, the next answer begins within 0.5 s, also while a long question is read.
+- **Refused:** wrong JSON, too many tokens or bytes, another `Host`, any `Origin`, and other types of content. The server goes on after each.
+- **Ctrl-C** ends it within about a second, also during an answer.
+
+**The packages changed.** In Blood, a package that another one uses cannot be a program. So `src/` is now the library, and `cli/` and `server/` are the programs. `mlx-blood` is built with `blood build mlx_cli.main`, and has no function of the network in it.
+
+**Limits:**
+
+- Until step 4, a request with `tools` gets an error.
+- Also with the effort `none`, the model sometimes thinks before it answers. A program that shows only `content` then shows nothing for a while.
+- A program that does not read its answer holds up the others for up to 30 seconds, which is the limit of the package `http` for a write.
+- When MLX fails during a stream, the program gets an error in the stream. Without a stream, the connection closes, because the status 200 is sent already. Neither was tried.
+- Fields that the server does not know are ignored, such as `top_k`.
+
+An idea for later: a page to chat in the browser, with [blood-web](https://github.com/anomalyco/blood-web). It stands on the same package `http`, but needs Blood 0.0.28.
 
 ## Decisions
 

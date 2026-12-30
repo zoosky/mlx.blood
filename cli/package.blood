@@ -1,0 +1,9 @@
+/// The program `mlx-blood`. It has no right to the network.
+Package {
+    name: "mlx_cli"
+    src: "."
+    entry: "mlx_cli.main"
+    ffi: Ffi { symbols: [] }
+    caps: [.Env, .Fs, .Process, .Random, .Stdio, .Tty]
+    deps: [Dep { name: "mlx", caps: [.Env, .Fs, .Process, .Random, .Stdio, .Tty], allow_ffi: true }]
+}

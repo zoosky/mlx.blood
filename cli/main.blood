@@ -1,0 +1,6 @@
+/// `mlx-blood`, see src/main.blood for its commands.
+namespace mlx_cli
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Poll, std.sys.Tty } {
+    provide { mlx.Mlx } { mlx.run_command(std.os.args()) }
+}

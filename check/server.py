@@ -1,0 +1,213 @@
+"""Tests mlx-blood-server from outside, with the `openai` package and with plain connections. It starts and stops its own server.
+
+Run: python check/server.py MODEL_DIR [PART...], in the directory of the repository. Without a PART, all of them run.
+"""
+import json
+import re
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+
+from openai import APIStatusError, OpenAI
+
+MODEL, PARTS = sys.argv[1], sys.argv[2:]
+server = subprocess.Popen(["./mlx-blood-server", MODEL, "--port", "0"], stderr=subprocess.PIPE, text=True)
+log = []
+for line in server.stderr:
+    log.append(line)
+    if found := re.search(r"127\.0\.0\.1:(\d+)", line):
+        break
+else:
+    sys.exit("the server did not start: " + "".join(log))
+PORT = int(found[1])
+threading.Thread(target=lambda: log.extend(server.stderr), daemon=True).start()
+client = OpenAI(base_url=f"http://127.0.0.1:{PORT}/v1", api_key="none", max_retries=0, timeout=120)
+bad = 0
+
+
+def check(name, ok, note=""):
+    global bad
+    bad += not ok
+    print("ok    " if ok else "FAILED", name, note, flush=True)
+
+
+def ask(messages, **more):
+    if isinstance(messages, str):
+        messages = [{"role": "user", "content": messages}]
+    return client.chat.completions.create(model="any", messages=messages, **{"temperature": 0} | more)
+
+
+def joined(stream):
+    """The text, the thinking, the reason, and the usage of a stream."""
+    text, thought, reason, usage = "", "", None, None
+    for c in stream:
+        usage = c.usage or usage
+        for x in c.choices:
+            text += x.delta.content or ""
+            thought += getattr(x.delta, "reasoning_content", None) or ""
+            reason = x.finish_reason or reason
+    return text, thought, reason, usage
+
+
+def has_text(chunk):
+    """Also with little effort, the model can think before it answers."""
+    return any(x.delta.content or getattr(x.delta, "reasoning_content", None) for x in chunk.choices)
+
+
+def raw(method, path, body=b"", **headers):
+    head = {"Host": f"127.0.0.1:{PORT}", "Content-Type": "application/json", "Content-Length": str(len(body)), "Connection": "close"} | {k.replace("_", "-"): v for k, v in headers.items()}
+    with socket.create_connection(("127.0.0.1", PORT), timeout=60) as s:
+        s.sendall(f"{method} {path} HTTP/1.1\r\n".encode() + "".join(f"{k}: {v}\r\n" for k, v in head.items() if v is not None).encode() + b"\r\n")
+        try:
+            s.sendall(body)
+        except OSError:
+            pass  # A refused body is not read.
+        got = b""
+        try:
+            while part := s.recv(65536):
+                got += part
+        except ConnectionResetError:
+            pass
+    return int(got.split(b" ")[1]) if got else 0, got.partition(b"\r\n\r\n")[2].decode()
+
+
+def answers():
+    q = "Name three rivers in India, one per line."
+    whole = ask(q)
+    m = whole.choices[0]
+    # The same steps as in the other program, so the same answer.
+    chat = subprocess.run(["./mlx-blood", "chat", MODEL, q, "--temp", "0"], capture_output=True, text=True)
+    check("the answer is that of chat", m.message.content.strip() == chat.stdout.strip() and m.finish_reason == "stop", repr(m.message.content))
+    text, thought, reason, usage = joined(ask(q, stream=True, stream_options={"include_usage": True}))
+    check("a stream has the same text", (text, reason) == (m.message.content, "stop") and usage.completion_tokens == whole.usage.completion_tokens)
+    check("the same request again reads nothing", usage.prompt_tokens_details.cached_tokens == usage.prompt_tokens)
+    cut = ask(q, max_tokens=12)
+    check("max_tokens cuts the answer", cut.choices[0].finish_reason == "length" and cut.usage.completion_tokens == 12)
+    word = text.split()[1]
+    short = ask(q, stop=[word])
+    check("a stop text ends the answer", short.choices[0].finish_reason == "stop" and short.choices[0].message.content == text[:text.index(word)], repr(word))
+    a, b, c = (ask("Invent a name for a cat.", temperature=1, seed=s).choices[0].message.content for s in (5, 5, 6))
+    check("a seed repeats an answer", a == b, repr((a[:30], c[:30])))
+    m = ask("What is 17 * 23?", reasoning_effort="high").choices[0].message
+    check("the thinking has a field of its own", "391" in m.content and m.reasoning_content and m.reasoning_content not in m.content, f"{len(m.reasoning_content or '')} characters")
+    m = ask("Reply with exactly: 🙂 Grüße, 日本 \"x\"\\n").choices[0].message.content
+    check("characters of several tokens", "🙂" in m and "日本" in m and "\ufffd" not in m, repr(m))
+
+
+def talk():
+    messages, cached = [{"role": "system", "content": "Answer in one sentence."}], []
+    for q in ("My name is Rosa. Name a river in Switzerland.", "How long is it?", "What is my name?"):
+        messages.append({"role": "user", "content": q})
+        text, thought, reason, usage = joined(ask(messages, stream=True, stream_options={"include_usage": True}, reasoning_effort="low"))
+        # Like most programs, this one leaves out the thinking.
+        messages.append({"role": "assistant", "content": text})
+        cached.append((usage.prompt_tokens_details.cached_tokens, usage.prompt_tokens))
+    check("a conversation of 3 questions", "Rosa" in text, repr(text))
+    check("each question goes on from the one before", cached[1][0] >= cached[0][1] and cached[2][0] >= cached[1][1], str(cached))
+
+
+def long():
+    text = open("README.md").read()
+    messages = [{"role": "user", "content": (text * 9)[:38000] + "\n\nWhat is this program for? One sentence."}]
+    t = time.time()
+    first = ask(messages)
+    t1 = time.time() - t
+    messages += [{"role": "assistant", "content": first.choices[0].message.content}, {"role": "user", "content": "In German, please."}]
+    t = time.time()
+    s = ask(messages, stream=True, stream_options={"include_usage": True})
+    for c in s:
+        if has_text(c):
+            break
+    t2 = time.time() - t
+    usage = joined(s)[3]
+    check("a follow-up to a long text begins in under a second", t2 < 1 and first.usage.prompt_tokens >= 10000, f"{first.usage.prompt_tokens} tokens: whole answer {t1:.1f} s, then the first piece after {t2:.2f} s, {usage.prompt_tokens_details.cached_tokens} of {usage.prompt_tokens} cached; {log[-1].split(chr(44) + chr(32))[2]}")
+
+
+def errors():
+    body = json.dumps({"messages": [{"role": "user", "content": "Hi"}], "max_tokens": 2}).encode()
+    path = "/v1/chat/completions"
+    cases = [("no JSON", 400, ("POST", path, b"{")), ("no messages", 400, ("POST", path, b"{}")), ("deep JSON", 400, ("POST", path, b"[" * 100000)), ("no UTF-8", 400, ("POST", path, b'{"messages":[{"role":"user","content":"\xff"}]}')),
+             ("an unknown path", 404, ("GET", "/v1/nothing")), ("a wrong method", 405, ("GET", path)), ("too many bytes", 413, ("POST", path, b" " * 17_000_000)),
+             ("too many tokens", 400, ("POST", path, json.dumps({"messages": [{"role": "user", "content": "a b " * 70000}]}).encode()))]
+    for name, status, args in cases:
+        got = raw(*args)
+        kind = None
+        try:
+            kind = json.loads(got[1])["error"]["type"]
+        except (ValueError, KeyError, TypeError):
+            pass
+        check(name, got[0] == status and (kind == "invalid_request_error" or status == 413), f"{got[0]} {got[1][:110]}")
+    # Half of a character in JSON becomes U+FFFD, as in Python with errors="replace".
+    got = raw("POST", path, rb'{"max_tokens":1,"messages":[{"role":"user","content":"\ud83d"}]}')
+    check("half a character", got[0] == 200, str(got[0]))
+    for name, status, headers in [("another Host", 403, {"Host": "evil.example"}), ("a website", 403, {"Origin": "https://evil.example"}), ("a form", 415, {"Content_Type": "text/plain"}), ("no type", 415, {"Content_Type": None})]:
+        got = raw("POST", path, body, **headers)
+        check(name, got[0] == status, f"{got[0]} {got[1][:110]}")
+    try:
+        ask("Hi", n=2)
+        check("the package gets an error", False)
+    except APIStatusError as e:
+        check("the package gets an error", e.status_code == 400 and "n above 1" in e.message)
+    check("the server still answers", raw("POST", path, body)[0] == 200 and raw("GET", "/health")[1] == '{"status":"ok","requests":0}' and client.models.list().data[0].id == "inkling-2-mini")
+
+
+def line():
+    got = {}
+
+    def one(n):
+        got[n] = joined(ask(f"Write the number {n} and nothing else.", stream=True))[0].strip()
+
+    threads = [threading.Thread(target=one, args=(n,)) for n in range(11, 17)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    check("six at once wait for each other", all(got[n] == str(n) for n in got) and len(got) == 6, str(got))
+    s = ask("Write a very long story about the sea.", stream=True, temperature=1)
+    for _ in range(20):
+        next(s)
+    s.close()
+    t = time.time()
+    ask("Say hi.", max_tokens=1)
+    check("a closed connection makes room", time.time() - t < 1, f"{time.time() - t:.2f} s")
+    # The same while the prompt is still read.
+    with socket.create_connection(("127.0.0.1", PORT)) as c:
+        b = json.dumps({"messages": [{"role": "user", "content": "one two three " * 12000}]}).encode()
+        c.sendall(f"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{PORT}\r\nContent-Type: application/json\r\nContent-Length: {len(b)}\r\n\r\n".encode() + b)
+        time.sleep(2)
+    t = time.time()
+    ask("Say hi.", max_tokens=1)
+    check("also while a long question is read", time.time() - t < 2, f"{time.time() - t:.2f} s")
+
+
+def speed():
+    q = "Write 400 words about the history of tea."
+    ask("Hi", max_tokens=1)
+    rates = []
+    for _ in range(3):
+        s, t0 = ask(q, stream=True, max_tokens=300), None
+        for c in s:
+            if has_text(c):
+                t0 = t0 or time.time()
+        rates.append(299 / (time.time() - t0))
+    own = [float(re.search(r"([\d.]+) tokens per second", subprocess.run(["./mlx-blood", "chat", MODEL, q, "--temp", "0", "-n", "300"], capture_output=True, text=True).stderr)[1]) for _ in range(3)]
+    check("as fast as chat", max(rates) > 0.97 * max(own), f"server {[round(r, 1) for r in rates]}, chat {own} tokens per second")
+
+
+try:
+    for part in (answers, talk, long, errors, line, speed):
+        if not PARTS or part.__name__ in PARTS:
+            part()
+    s = ask("Write a very long story about the sea.", stream=True)
+    next(s)
+    t = time.time()
+    server.send_signal(signal.SIGINT)
+    server.wait(10)
+    check("Ctrl-C ends the server during an answer", server.returncode == 0 and time.time() - t < 4, f"{time.time() - t:.1f} s, status {server.returncode}")
+    # Python crashes in the garbage collector when a stream is still open at its end.
+    s.close()
+finally:
+    server.kill()
+print("".join(log[-5:]) + f"{bad} tests failed" if bad else "all of the tests pass")
+sys.exit(bad > 0)

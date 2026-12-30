@@ -1,0 +1,156 @@
+/// The requests, of which the oldest one is answered and the others wait. Nothing here runs on another thread: `Engine.pull` makes one step,
+/// a token or a part of a prompt, and then the server looks after its connections.
+namespace mlx_server
+
+/// The most requests at once, with the one that is answered.
+pub const LINE: u64 = 64
+/// Saved points of the conversation in the caches.
+priv const POINTS: u64 = 4
+/// The most bytes for one write. The queue of a connection has 256 KB.
+priv const WRITE: u64 = 32_768
+
+priv struct Job {
+    id: u64
+    ask: Ask
+    by: mlx.Sampler
+    answer: mlx.Answer
+    stops: Stops
+    reply: Reply
+    /// The token that was made last, and that the model has not read.
+    last: Option<u32>
+    begun: bool
+    done: bool
+    /// Ends the connection, because something went wrong after the answer had begun.
+    broken: bool
+    sent: u64
+    came: u64
+    first: u64
+}
+
+pub struct Engine {
+    tok: mlx.Tokenizer
+    model: mlx.Model
+    session: mlx.Session
+    jobs: Vec<Job>
+    /// How much the model thinks when a request does not say it.
+    pub effort: str
+    /// Makes the IDs of the answers differ from those before a restart.
+    boot: str
+}
+
+pub fn Engine.new(move tok: mlx.Tokenizer, move model: mlx.Model, effort: str, boot: str) -> Engine needs { mlx.Mlx } {
+    Engine { tok: move tok, model: move model, session: mlx.Session.new(POINTS), jobs: [], effort: effort.clone(), boot: boot.clone() }
+}
+pub fn Engine.waiting(en: Engine) -> u64 { en.jobs.len() }
+
+/// Puts a request in the line, and tells whether its answer is a stream.
+pub fn Engine.add(mut en: Engine, id: u64, body: [u8], created: i64, seed: u64) -> bool fails { Refused } {
+    if en.jobs.len() >= LINE { fail Refused { status: 503, message: "$LINE requests wait already" } }
+    let ask = ask_of(en.tok, body, en.effort)?
+    let stream = ask.stream
+    let answer = mlx.Answer.new(en.tok) catch { mlx.MlxError { message } => fail Refused { status: 500, message } }
+    en.jobs.push(Job {
+        id, by: mlx.Sampler.new(ask.temp, ask.top_p, ask.seed ?? seed), answer, stops: Stops.new(ask.stops),
+        reply: Reply.new("chatcmpl-${en.boot}-$id", created, stream, ask.usage, ask.prompt.len()),
+        ask, last: .None, begun: false, done: false, broken: false, sent: 0, came: std.perf.now_ns(), first: 0,
+    })
+    stream
+}
+
+priv fn Engine.find(en: Engine, id: u64) -> Option<u64> {
+    for i in 0u64..en.jobs.len() { if en.jobs[i].id == id { return .Some(i) } }
+    .None
+}
+/// Forgets a request, also in the middle of its answer.
+pub fn Engine.drop(mut en: Engine, id: u64) needs { std.sys.Stdio } {
+    if en.find(id) is .Some(i) {
+        if !en.jobs[i].done { std.sys.Stdio.eprintln("${en.jobs[i].reply.id}: the program closed the connection after ${en.jobs[i].reply.made} tokens") }
+        let _ = try en.jobs.remove(i)
+    }
+}
+
+/// Makes a step if the request is the first one, and hands out what there is for it.
+pub fn Engine.pull(mut en: Engine, id: u64, mut out: std.bytes.Bytes) -> http.PullStep needs { mlx.Mlx, std.sys.Fs, std.sys.Stdio } {
+    let .Some(i) = en.find(id) else { return http.PullStep.Abort }
+    // The beginning of a stream goes out before the first step, which can take long.
+    if i == 0 && !en.jobs[0].done && en.jobs[0].reply.out.len() == 0 { en.step() }
+    if en.jobs[i].broken { return http.PullStep.Abort }
+    let from = en.jobs[i].sent
+    let all = en.jobs[i].reply.out.len()
+    let to = std.num.min(all, from + WRITE)
+    out.push_bytes(en.jobs[i].reply.out.view_range(from, to))
+    en.jobs[i].sent = to
+    if to < all { return http.PullStep.More }
+    if en.jobs[i].done {
+        en.drop(id)
+        return http.PullStep.Done
+    }
+    en.jobs[i].reply.out.clear()
+    en.jobs[i].sent = 0
+    http.PullStep.Wait
+}
+
+priv fn Engine.step(mut en: Engine) needs { mlx.Mlx, std.sys.Fs, std.sys.Stdio } {
+    try { en.compute()? } catch {
+        mlx.MlxError { message } => {
+            std.sys.Stdio.eprintln("${en.jobs[0].reply.id}: $message")
+            // The caches may be half of a step ahead.
+            en.session.clear()
+            en.jobs[0].done = true
+            if en.jobs[0].ask.stream { en.jobs[0].reply.out.push_str("data: ${error_json(500, message, "")}\n\n") } else { en.jobs[0].broken = true }
+        }
+    }
+}
+
+/// Reads a part of the prompt, or the last token. When everything is read, makes the next token.
+priv fn Engine.compute(mut en: Engine) needs { mlx.Mlx, std.sys.Fs, std.sys.Stdio } fails { mlx.MlxError } {
+    if en.jobs[0].last is .Some(id) {
+        en.session.read(en.model, [id])?
+    } else {
+        let all = en.jobs[0].ask.prompt.len()
+        if !en.jobs[0].begun {
+            en.jobs[0].begun = true
+            en.jobs[0].reply.cached = en.session.start(en.jobs[0].ask.prompt)?
+        }
+        let at = en.session.ids.len()
+        let end = std.num.min(at + mlx.CHUNK, all)
+        if at < end { en.session.read(en.model, en.jobs[0].ask.prompt[at..end])? }
+        if end < all { return }
+        en.session.save()?
+    }
+    let id = en.jobs[0].by.next(en.session.logits ?? fail mlx.MlxError { message: "there are no logits" })?
+    if en.jobs[0].reply.made == 0 { en.jobs[0].first = std.perf.now_ns() }
+    en.accept(id)
+}
+
+/// Adds a token to the answer of the first request, and ends it when it is over.
+priv fn Engine.accept(mut en: Engine, id: u32) needs { std.sys.Stdio } {
+    en.jobs[0].last = .Some(id)
+    let before = en.jobs[0].answer.part
+    let piece = en.jobs[0].answer.take(en.tok, id)
+    en.put(before, piece)
+    if id == en.jobs[0].answer.stop { return en.end("stop") }
+    en.jobs[0].reply.made += 1
+    if en.jobs[0].stops.hit { return en.end("stop") }
+    if en.jobs[0].reply.made >= en.jobs[0].ask.limit {
+        let left = en.jobs[0].answer.finish()
+        en.put(en.jobs[0].answer.part, left)
+        en.end("length")
+    }
+}
+priv fn Engine.put(mut en: Engine, part: mlx.Part, text: str) {
+    if part == mlx.Part.Text {
+        let ready = en.jobs[0].stops.push(text)
+        en.jobs[0].reply.say(ready)
+    } else if part == mlx.Part.Aside { en.jobs[0].reply.think(text) }
+}
+priv fn Engine.end(mut en: Engine, reason: str) needs { std.sys.Stdio } {
+    let rest = en.jobs[0].stops.finish()
+    en.jobs[0].reply.say(rest)
+    en.jobs[0].reply.end(reason)
+    en.jobs[0].done = true
+    let j = en.jobs[0]
+    let now = std.perf.now_ns()
+    let speed = if j.reply.made > 1 && now > j.first { ", ${std.f64.round((j.reply.made - 1).to_f64() * 1e10f64 / (now - j.first).to_f64()) / 10.0f64} per second" } else { "" }
+    std.sys.Stdio.eprintln("${j.reply.id}: ${j.reply.asked} tokens, ${j.reply.cached} of them in the caches, first token after ${std.f64.round(mlx.ms(j.came, j.first)) / 1000.0f64} s, answer ${j.reply.made} tokens$speed, $reason")
+}

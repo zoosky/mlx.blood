@@ -1,0 +1,51 @@
+/// `mlx-blood-server DIR [--port N] [--effort NAME]`: the chat interface of OpenAI on 127.0.0.1.
+namespace mlx_server
+
+priv const USAGE: str = "usage: mlx-blood-server DIR [--port N] [--effort none|minimal|low|medium|high|xhigh|max]\n  --port 8090    the port on 127.0.0.1, 0 for a free one\n  --effort none  how much the model thinks when a request has no reasoning_effort"
+/// The most bytes of a request.
+priv const BODY: u64 = 16_777_216
+
+priv fn serve(args: [str]) needs { mlx.Mlx, std.sys.Host } fails { mlx.MlxError, std.sys.IoError, http.RouteConflict } {
+    if args.len() % 2 == 0 || args[0].starts_with("-") { fail mlx.MlxError { message: USAGE } }
+    let port: u16 = 8090
+    let effort = "none"
+    let i: u64 = 1
+    while i + 1 < args.len() {
+        match args[i] {
+            "--port" => {
+                let n = mlx.number(args[i + 1])?
+                if n > 65535 { fail mlx.MlxError { message: "--port must be at most 65535" } }
+                port = n.to_u16()
+            }
+            "--effort" => { effort = args[i + 1].clone() }
+            _ => fail mlx.MlxError { message: USAGE }
+        }
+        i += 2
+    }
+    // What can be wrong comes before the model, which takes seconds to load.
+    let tok = mlx.Tokenizer.open(args[0])?
+    let _ = mlx.chat_start(tok, "", effort)?
+    mlx.mlx_open()?
+    let model = mlx.Model.open(mlx.Weights.open(args[0])?)?
+    let state = std.sync.Shared.new_mutex<Engine>(Engine.new(move tok, move model, effort, "${mlx.random_seed()?}"))
+    defer std.sync.Shared.release_mutex<Engine>(move state)
+    let stop = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+    defer { stop.close() ?? () }
+    let (srv, h) = http.BoundServer.bind(http.ServerConfig { port, config: http.Config { max_body: BODY }, drain_ms: 500 })?
+    defer h.release()
+    std.sys.Stdio.eprintln("${MODEL} on http://127.0.0.1:${h.port()}/v1, effort $effort")
+    provide { Server(state, h.port(), h), http.WorkerLane.None, http.PipeLane.None, http.SseHub.None, http.Ticker.None } { http.BoundServer.run_on_signals(move srv, stop)? }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, mlx.Mlx } {
+        try {
+            serve(std.os.args())?
+            0u8
+        } catch {
+            mlx.MlxError { message } => { std.sys.Stdio.eprintln("error: $message"); 1u8 },
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("error: cannot serve: $kind $path"); 1u8 },
+            _ => { std.sys.Stdio.eprintln("error: two routes are the same"); 1u8 },
+        }
+    }
+}
