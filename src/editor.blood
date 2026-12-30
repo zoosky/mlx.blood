@@ -1,0 +1,338 @@
+/// The editor for the questions of a conversation: from the bytes of the keyboard to keys, to a text with a cursor, to its rows.
+/// Nothing here needs a terminal but `cook` and `uncook`.
+namespace mlx
+
+/// The columns before the text of every row, for the "> ".
+priv const INDENT: u64 = 2
+priv const TAB: u64 = 4
+
+@derive(std.Eq, std.Show)
+pub enum Key { Text(str), Enter, Line, Left, Right, Up, Down, WordLeft, WordRight, Home, End, Back, Delete, CutBefore, CutAfter, CutWord, Leave, Stop, Redraw, Nothing }
+
+/// Sorts what the terminal sends into keys. A read can end within a key, a pasted text, or a character, and the rest waits.
+pub struct Keys { wait: Vec<u8>, pasting: bool, joiner: Joiner }
+
+pub fn Keys.new() -> Keys { Keys { wait: [], pasting: false, joiner: Joiner.new() } }
+pub fn Keys.push(mut k: Keys, bytes: [u8]) { for b in bytes { k.wait.push(b) } }
+
+/// Without control characters, except the ends of lines and tabs.
+priv fn clean(text: str) -> str {
+    let b = std.bytes.of_str(text)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < b.len() {
+        // U+0080 to U+009F are control characters too.
+        if b[i] == 0xC2 && i + 1 < b.len() && b[i + 1] < 0xA0 {
+            i += 2
+            continue
+        }
+        if (b[i] >= 32 && b[i] != 127) || b[i] == 10 || b[i] == 9 { out.push(b[i]) }
+        i += 1
+    }
+    std.text.from_utf8_slice(out) catch { std.Malformed { .. } => "" }
+}
+
+/// A pasted text. Terminals send the end of a line as CR, some as CR LF or LF.
+priv fn pasted(bytes: [u8]) -> str {
+    let out: Vec<u8> = []
+    for i in 0u64..bytes.len() {
+        if bytes[i] == 13 { out.push(10) } else if bytes[i] != 10 || i == 0 || bytes[i - 1] != 13 { out.push(bytes[i]) }
+    }
+    let j = Joiner.new()
+    let text = j.push(out)
+    clean("$text${j.finish()}")
+}
+
+/// The key of a sequence that ends with `last` and has `args` between it and its beginning.
+priv fn named(args: str, last: u8) -> Key {
+    // A 2 is Shift, and everything else that comes with an arrow is a way to go by words.
+    let word = args.contains(";") && !args.ends_with(";2")
+    match last {
+        0x41 => Key.Up
+        0x42 => Key.Down
+        0x43 => if word { Key.WordRight } else { Key.Right }
+        0x44 => if word { Key.WordLeft } else { Key.Left }
+        0x48 => Key.Home
+        0x46 => Key.End
+        // Enter with Shift, Alt, or Ctrl, in the two ways that terminals have to tell it from Enter alone.
+        0x75 => if args.starts_with("13;") { Key.Line } else { Key.Nothing }
+        0x7E => match args {
+            "1" | "7" => Key.Home
+            "4" | "8" => Key.End
+            "3" => Key.Delete
+            _ => if args.starts_with("27;") && args.ends_with(";13") { Key.Line } else { Key.Nothing }
+        }
+        _ => Key.Nothing
+    }
+}
+
+priv fn Keys.skip(mut k: Keys, n: u64) { k.wait = k.wait[n..k.wait.len()].to_vec() }
+
+/// The end of a pasted text: ESC [ 201 ~
+priv const PASTED: [u8; 6] = [27, 91, 50, 48, 49, 126]
+
+/// The next key, or nothing until more bytes come.
+pub fn Keys.next(mut k: Keys) -> Option<Key> {
+    let n = k.wait.len()
+    if k.pasting {
+        for i in 0u64..n {
+            if k.wait[i] != 27 || i + PASTED.len() > n || k.wait[i..i + PASTED.len()] != PASTED[0..PASTED.len()] { continue }
+            let text = pasted(k.wait[0..i])
+            k.skip(i + PASTED.len())
+            k.pasting = false
+            return .Some(Key.Text(text))
+        }
+        return .None
+    }
+    if n == 0 { return .None }
+    let b = k.wait[0]
+    if b >= 32 && b != 127 {
+        let end: u64 = 1
+        while end < n && k.wait[end] >= 32 && k.wait[end] != 127 { end += 1 }
+        let text = clean(k.joiner.push(k.wait[0..end]))
+        k.skip(end)
+        return .Some(if text == "" { Key.Nothing } else { Key.Text(text) })
+    }
+    if b != 27 {
+        k.skip(1)
+        return .Some(match b {
+            13 => Key.Enter
+            10 => Key.Line
+            9 => Key.Text("\t")
+            8 | 127 => Key.Back
+            1 => Key.Home
+            2 => Key.Left
+            4 => Key.Leave
+            5 => Key.End
+            6 => Key.Right
+            11 => Key.CutAfter
+            12 => Key.Redraw
+            14 => Key.Down
+            16 => Key.Up
+            21 => Key.CutBefore
+            23 => Key.CutWord
+            26 => Key.Stop
+            _ => Key.Nothing
+        })
+    }
+    if n == 1 { return .None }
+    let c = k.wait[1]
+    if c == 91 || c == 79 {
+        let end: u64 = 2
+        while end < n && k.wait[end] >= 0x20 && k.wait[end] < 0x40 { end += 1 }
+        if end == n { return .None }
+        let args = std.text.from_utf8_slice(k.wait[2..end]) catch { std.Malformed { .. } => "" }
+        let last = k.wait[end]
+        k.skip(end + 1)
+        if last == 126 && args == "200" {
+            k.pasting = true
+            return k.next()
+        }
+        return .Some(named(args, last))
+    }
+    // Escape alone cannot be told from the beginning of a key, so it does nothing until the next one.
+    if c == 27 {
+        k.skip(1)
+        return .Some(Key.Nothing)
+    }
+    // With Alt.
+    k.skip(2)
+    .Some(match c {
+        10 | 13 => Key.Line
+        98 => Key.WordLeft
+        102 => Key.WordRight
+        127 | 8 => Key.CutWord
+        _ => Key.Nothing
+    })
+}
+
+/// A text with a cursor, which is before byte `at`. `top` is the first row on the screen, and `row` the one there with the cursor.
+pub struct Editor { pub keys: Keys, pub text: str, pub at: u64, top: u64, row: u64 }
+
+pub fn Editor.new() -> Editor { Editor { keys: Keys.new(), text: "", at: 0, top: 0, row: 0 } }
+
+/// Puts `new` in place of the bytes from `from` to `to`, and the cursor after it.
+priv fn Editor.swap(mut e: Editor, from: u64, to: u64, new: str) {
+    e.text = "${e.text[0..from]}$new${e.text[to..e.text.len()]}"
+    e.at = from + new.len()
+}
+priv fn Editor.before(e: Editor) -> u64 { if e.at == 0 { 0 } else { std.text.prev_grapheme(e.text, e.at) } }
+priv fn Editor.after(e: Editor) -> u64 { if e.at == e.text.len() { e.at } else { std.text.next_grapheme(e.text, e.at) } }
+priv fn blank(b: u8) -> bool { b == 32 || b == 10 || b == 9 }
+priv fn Editor.word_before(e: Editor) -> u64 {
+    let b = std.bytes.of_str(e.text)
+    let i = e.at
+    while i > 0 && blank(b[i - 1]) { i -= 1 }
+    while i > 0 && !blank(b[i - 1]) { i -= 1 }
+    i
+}
+priv fn Editor.word_after(e: Editor) -> u64 {
+    let b = std.bytes.of_str(e.text)
+    let i = e.at
+    while i < b.len() && blank(b[i]) { i += 1 }
+    while i < b.len() && !blank(b[i]) { i += 1 }
+    i
+}
+/// Where the line of the cursor begins and ends.
+priv fn Editor.line(e: Editor) -> (u64, u64) {
+    let b = std.bytes.of_str(e.text)
+    let from = e.at
+    while from > 0 && b[from - 1] != 10 { from -= 1 }
+    let to = e.at
+    while to < b.len() && b[to] != 10 { to += 1 }
+    (from, to)
+}
+
+/// A row of the screen: the bytes of the text in it.
+@derive(std.Eq, std.Show, Copy)
+pub struct Row { from: u64, to: u64 }
+
+priv fn cells(g: str) -> u64 { if g == "\t" { TAB } else { std.text.grapheme_width(g) } }
+
+/// The rows of a text on a screen with `cols` columns, and the row and column of the cursor. The last column stays empty for the
+/// cursor, because terminals differ in where it goes after the last one.
+pub fn rows_of(text: str, at: u64, cols: u64) -> (Vec<Row>, u64, u64) {
+    let width = std.num.max(cols, INDENT + 5) - INDENT - 1
+    let rows: Vec<Row> = []
+    let from: u64 = 0
+    let col: u64 = 0
+    let cur: (u64, u64) = (0, 0)
+    let i: u64 = 0
+    while i < text.len() {
+        let end = std.text.next_grapheme(text, i)
+        let g = text[i..end]
+        let w = cells(g)
+        if g != "\n" && col + w > width {
+            rows.push(Row { from, to: i })
+            from = i
+            col = 0
+        }
+        if i == at { cur = (rows.len(), col) }
+        if g == "\n" {
+            rows.push(Row { from, to: i })
+            from = end
+            col = 0
+        } else { col += w }
+        i = end
+    }
+    if at == text.len() { cur = (rows.len(), col) }
+    rows.push(Row { from, to: text.len() })
+    (rows, cur.0, cur.1)
+}
+
+/// Moves the cursor a row up or down, to the same column if the row is long enough.
+priv fn Editor.go(mut e: Editor, down: bool, cols: u64) {
+    let (rows, row, col) = rows_of(e.text, e.at, cols)
+    if (down && row + 1 == rows.len()) || (!down && row == 0) { return }
+    let r = rows[if down { row + 1 } else { row - 1 }]
+    let i = r.from
+    let c: u64 = 0
+    while i < r.to {
+        let end = std.text.next_grapheme(e.text, i)
+        c += cells(e.text[i..end])
+        // The end of a row that goes on in the next one is the beginning of that.
+        if c > col || (end == r.to && end < e.text.len() && std.bytes.of_str(e.text)[end] != 10) { break }
+        i = end
+    }
+    e.at = i
+}
+
+/// Does what a key says. Enter, Ctrl-Z, and Ctrl-D without a text are for the caller.
+pub fn Editor.press(mut e: Editor, key: Key, cols: u64) {
+    match key {
+        .Text(new) => e.swap(e.at, e.at, new)
+        .Line => e.swap(e.at, e.at, "\n")
+        .Left => { e.at = e.before() }
+        .Right => { e.at = e.after() }
+        .WordLeft => { e.at = e.word_before() }
+        .WordRight => { e.at = e.word_after() }
+        .Up => e.go(false, cols)
+        .Down => e.go(true, cols)
+        .Home => { e.at = e.line().0 }
+        .End => { e.at = e.line().1 }
+        .Back => e.swap(e.before(), e.at, "")
+        .Delete | .Leave => e.swap(e.at, e.after(), "")
+        .CutBefore => e.swap(e.line().0, e.at, "")
+        .CutAfter => e.swap(e.at, e.line().1, "")
+        .CutWord => e.swap(e.word_before(), e.at, "")
+        .Enter | .Stop | .Redraw | .Nothing => {}
+    }
+}
+
+/// The text from row `first` to before `last`, each row after its indent.
+priv fn shown(text: str, rows: [Row], first: u64, last: u64) -> str {
+    let out = ""
+    for i in first..last {
+        if i > first { out.push("\r\n") }
+        out.push(if i == 0 { "> " } else { "  " })
+        let part = text[rows[i].from..rows[i].to].clone()
+        out.push(part.replace("\t", "    "))
+    }
+    out
+}
+priv fn up(n: u64) -> str { if n == 0 { "" } else { "\u{1b}[${n}A" } }
+
+/// What to send to the terminal to show the text, in place of what was shown before. If it is higher than the screen, that is the part
+/// with the cursor. It also asks for marks around pasted texts, because a shell turns them off when it stops the program.
+pub fn Editor.draw(mut e: Editor, cols: u64, height: u64) -> str {
+    let (rows, row, col) = rows_of(e.text, e.at, cols)
+    let old = e.row
+    e.top = std.num.min(e.top, row)
+    if row >= e.top + height { e.top = row + 1 - height }
+    if e.top + height > rows.len() { e.top = rows.len() - std.num.min(rows.len(), height) }
+    let last = std.num.min(rows.len(), e.top + height)
+    e.row = row - e.top
+    "\u{1b}[?2004h\u{1b}[?25l\r${up(old)}\u{1b}[J${shown(e.text, rows, e.top, last)}${up(last - 1 - row)}\r\u{1b}[${col + INDENT}C\u{1b}[?25h"
+}
+
+/// Goes below what is shown, which stays. The next `draw` shows the text again.
+pub fn Editor.below(mut e: Editor) -> str {
+    e.row = 0
+    "\u{1b}[J\r\n"
+}
+
+/// Shows all of the text for the last time and forgets it. The next output begins below it.
+pub fn Editor.leave(mut e: Editor, cols: u64) -> str {
+    let rows = rows_of(e.text, e.at, cols).0
+    let out = "\r${up(e.row)}\u{1b}[J${shown(e.text, rows, 0, rows.len())}\r\n"
+    e.text = ""
+    e.at = 0
+    e.top = 0
+    e.row = 0
+    out
+}
+
+/// The terminal sends every key at once and does not show it, for the whole conversation. Ctrl-C stays a signal, and "\n" still begins
+/// a line. This is the mode of macOS with some of its bits off. Returns the mode before.
+pub fn uncook() -> std.sys.TtyMode needs { std.sys.Tty } fails { std.sys.IoError } {
+    let fd = std.os.from_raw(0)
+    defer { let _ = std.os.into_raw(move fd) }
+    let was = std.sys.Tty.raw_mode(fd)?
+    let mode = was
+    // ICRNL, so that Enter is not Ctrl-J.
+    mode.words[0] = mode.words[0] & ~0x100u64
+    // ECHO, ICANON, and IEXTEN, which takes Ctrl-V and Ctrl-O.
+    mode.words[3] = mode.words[3] & ~0x508u64
+    // Byte 42 is the key that stops the program, Ctrl-Z. It has to come as a key, because the shell does not bring this mode back.
+    mode.words[5] = mode.words[5] | 0xFF0000u64
+    std.sys.Tty.restore(fd, mode)?
+    was
+}
+/// Stops the program, as Ctrl-Z does, with the terminal as it was. Returns when the shell lets it go on.
+pub fn suspend(was: std.sys.TtyMode) needs { std.sys.Process, std.sys.Tty } {
+    cook(was)
+    let _ = try std.sys.Process.kill(std.sys.Process.pid().to_u64(), std.os.SIGTSTP)
+    let _ = try uncook()
+}
+pub fn cook(was: std.sys.TtyMode) needs { std.sys.Tty } {
+    let fd = std.os.from_raw(0)
+    let _ = try std.sys.Tty.restore(fd, was)
+    let _ = std.os.into_raw(move fd)
+}
+/// The columns and rows of the terminal at stderr, or 80 and 24 if it does not say.
+pub fn screen() -> (u64, u64) needs { std.sys.Tty } {
+    let fd = std.os.from_raw(2)
+    let size = (try std.sys.Tty.winsize(fd)).ok()
+    let _ = std.os.into_raw(move fd)
+    if size is .Some(s) && s.cols > 0 && s.rows > 0 { (s.cols.to_u64(), s.rows.to_u64()) } else { (80, 24) }
+}

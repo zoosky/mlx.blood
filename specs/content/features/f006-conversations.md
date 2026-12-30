@@ -67,7 +67,7 @@ So single runs of the quantized model vary more than those without quantization,
 
 ## Limits
 
-- **1,023 bytes for a line on a terminal.** macOS takes no more, not even Enter, until some of the line is deleted. A pasted text with several lines becomes several questions. An editor for the line in the program would solve both.
+- A line on a terminal had at most 1,023 bytes, and a pasted text with several lines became several questions. F008 solves both.
 - A conversation cannot be saved, or gone back in.
 - No conversation near 128,000 tokens was held. The refusal was tested with a limit of 300.
 

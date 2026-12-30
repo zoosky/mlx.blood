@@ -106,10 +106,21 @@ priv fn read_stdin() -> str needs { std.sys.Stdio } fails { MlxError } {
     }
 }
 
+/// True for Ctrl-C. The other signals that are watched end the program, but not before the terminal is as it was.
+priv fn came(s: Option<std.sys.Signal>) -> bool fails { MlxError } {
+    match s {
+        .None => false
+        .Some(.Int) => true
+        .Some(_) => fail MlxError { message: "ended by a signal" }
+    }
+}
 /// True once Ctrl-C has arrived. Without a watcher, Ctrl-C ends the program.
 priv fn interrupted(w: Option<std.sys.SignalWatcher>) -> bool needs { std.sys.Signals } fails { MlxError } {
     if w is .Some(x) {
-        try { std.sys.Signals.try_recv(x)? is .Some(_) } catch { std.sys.IoError { .. } => fail MlxError { message: "cannot read signals" } }
+        try { came(std.sys.Signals.try_recv(x)?)? } catch {
+            std.sys.IoError { .. } => fail MlxError { message: "cannot read signals" },
+            MlxError { message } => fail MlxError { message },
+        }
     } else { false }
 }
 
@@ -182,8 +193,8 @@ pub fn Lines.take(mut l: Lines) -> Option<Vec<u8>> {
     .Some(line)
 }
 
-/// Waits until stdin has something. Ctrl-C at the prompt drops the line, as the terminal does, and says how to leave.
-priv fn wait_for_input(w: std.sys.SignalWatcher) needs { std.sys.Stdio, std.sys.Signals, std.sys.Poll } fails { std.sys.IoError } {
+/// Waits until stdin has something, or until Ctrl-C, which gives false.
+priv fn wait_for_input(w: std.sys.SignalWatcher) -> bool needs { std.sys.Signals, std.sys.Poll } fails { std.sys.IoError, MlxError } {
     let p = std.sys.Poll.open()?
     defer { let _ = try std.sys.Poll.close(mut p) }
     let readable = std.sys.Interest.of(.Readable)
@@ -192,12 +203,57 @@ priv fn wait_for_input(w: std.sys.SignalWatcher) needs { std.sys.Stdio, std.sys.
     let events: Vec<std.sys.PollEvent> = []
     while true {
         let _ = std.sys.Poll.wait(mut p, mut events, .None)?
-        if std.sys.Signals.try_recv(w)? is .Some(_) {
-            note("\n[Ctrl-D ends the conversation]\n> ")
-            continue
-        }
-        for e in events { if e.token.raw == 0 { return } }
+        if came(std.sys.Signals.try_recv(w)?)? { return false }
+        for e in events { if e.token.raw == 0 { return true } }
     }
+    true
+}
+priv const LEAVE: str = "[Ctrl-D ends the conversation]"
+
+/// The next question from the editor, or nothing when Ctrl-D ends the conversation.
+priv fn edited(mut e: Editor, w: std.sys.SignalWatcher, mode: std.sys.TtyMode) -> Option<str> needs { std.sys.Process, std.sys.Stdio, std.sys.Signals, std.sys.Poll, std.sys.Tty } fails { MlxError } {
+    let size = screen()
+    let changed = true
+    while true {
+        // What came while the model answered is here before anything new.
+        while e.keys.next() is .Some(key) {
+            changed = true
+            if key == Key.Leave && e.text == "" { return .None }
+            if key == Key.Stop {
+                note("\u{1b}[?2004l${e.below()}")
+                suspend(mode)
+                continue
+            }
+            if key == Key.Enter {
+                if e.text.trim() == "" { continue }
+                let text = e.text.clone()
+                note(e.leave(size.0))
+                return .Some(text)
+            }
+            e.press(key, size.0)
+        }
+        // A pasted text comes in many parts, and nothing changes until its end.
+        if changed {
+            size = screen()
+            note(e.draw(size.0, size.1))
+            changed = false
+        }
+        try {
+            if wait_for_input(w)? {
+                let more = std.bytes.Bytes.new()
+                if std.sys.Stdio.read_in(mut more)? == 0 { return .None }
+                e.keys.push(more.view_of())
+            } else {
+                note("${e.leave(size.0)}$LEAVE\n")
+                e.keys = Keys.new()
+                changed = true
+            }
+        } catch {
+            std.sys.IoError { .. } => fail MlxError { message: "cannot read the terminal" },
+            MlxError { message } => fail MlxError { message },
+        }
+    }
+    .None
 }
 
 /// The next question, or nothing at the end of the input.
@@ -212,21 +268,26 @@ priv fn next_question(mut l: Lines, w: Option<std.sys.SignalWatcher>) -> Option<
         }
         if l.over { return .None }
         try {
-            if w is .Some(x) { wait_for_input(x)? }
+            // Ctrl-C drops the line, as the terminal does.
+            if w is .Some(x) { while !wait_for_input(x)? { note("\n$LEAVE\n> ") } }
             let more = std.bytes.Bytes.new()
             if std.sys.Stdio.read_in(mut more)? == 0 { l.over = true }
             l.push(more.view_of())
-        } catch { std.sys.IoError { .. } => fail MlxError { message: "cannot read stdin" } }
+        } catch {
+            std.sys.IoError { .. } => fail MlxError { message: "cannot read stdin" },
+            MlxError { message } => fail MlxError { message },
+        }
     }
     .None
 }
 
-/// Answers every line of stdin, with the questions and answers before it in the caches.
-priv fn converse(m: Model, tok: Tokenizer, start: Vec<u32>, limit: u64, mut by: Sampler, w: Option<std.sys.SignalWatcher>) needs { Mlx, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.sys.Poll } fails { MlxError } {
+/// Answers every question, a line of stdin or a text of the editor, with the questions and answers before it in the caches.
+priv fn converse(m: Model, tok: Tokenizer, start: Vec<u32>, limit: u64, mut by: Sampler, w: Option<std.sys.SignalWatcher>, editing: Option<std.sys.TtyMode>) needs { Mlx, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Signals, std.sys.Poll, std.sys.Tty } fails { MlxError } {
     let s = Stream.new()
+    let editor = Editor.new()
     let wait = start.clone()
     let lines = Lines.new()
-    while next_question(mut lines, w)? is .Some(text) {
+    while (if editing is .Some(mode) && w is .Some(x) { edited(mut editor, x, mode)? } else { next_question(mut lines, w)? }) is .Some(text) {
         let ids = wait.clone()
         chat_ask(tok, text, mut ids)?
         let used = s.pos + ids.len()
@@ -258,7 +319,7 @@ priv fn random_seed() -> u64 needs { std.sys.Random } fails { MlxError } {
 priv fn is_option(text: str) -> bool { text == "-n" || (text.starts_with("--") && !text.contains(" ")) }
 
 /// `args` is DIR TEXT, and then the options. Without TEXT, it is a conversation.
-pub fn chat(args: [str]) needs { Mlx, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.sys.Poll } fails { MlxError } {
+pub fn chat(args: [str]) needs { Mlx, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Signals, std.sys.Poll, std.sys.Tty } fails { MlxError } {
     let system = ""
     let effort = "none"
     let limit: u64 = 0
@@ -303,10 +364,20 @@ pub fn chat(args: [str]) needs { Mlx, std.sys.Fs, std.sys.Random, std.sys.Stdio,
     let m = Model.open(Weights.open(args[0])?)?
     // Only a conversation on a terminal goes on after Ctrl-C. Otherwise it ends the program as usual.
     let w: Option<std.sys.SignalWatcher> = if many && std.sys.Stdio.is_tty(0) {
-        try { .Some(std.sys.Signals.open([std.sys.Signal.Int])?) } catch { std.sys.IoError { .. } => fail MlxError { message: "cannot watch for Ctrl-C" } }
+        try { .Some(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup])?) } catch { std.sys.IoError { .. } => fail MlxError { message: "cannot watch for Ctrl-C" } }
     } else { .None }
     defer { if move w is .Some(x) { let _ = try std.sys.Signals.close(move x) } }
-    if many { return converse(m, tok, start, limit, mut by, w)? }
+    if many {
+        // The editor needs a terminal for what it shows, too. If the mode cannot be set, the lines of the terminal still work.
+        let was: Option<std.sys.TtyMode> = if w is .Some(_) && std.sys.Stdio.is_tty(2) && (std.sys.Env.var("TERM") ?? "dumb") != "dumb" { (try uncook()).ok() } else { .None }
+        defer {
+            if was is .Some(mode) {
+                note("\u{1b}[?2004l")
+                cook(mode)
+            }
+        }
+        return converse(m, tok, start, limit, mut by, w, was)?
+    }
     if limit == 0 { limit = std.num.min(ANSWER, ROOM - ids.len()) }
     let s = Stream.new()
     let r = respond(m, mut s, tok, ids, start.len(), limit, mut by, w)?

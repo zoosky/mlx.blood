@@ -85,10 +85,10 @@ work/ref/bin/python check/fuzz_tokens.py $M 0 work    # random texts, 10 seconds
 
 ## The terminal
 
-`terminal.py` holds two conversations on a pseudo terminal, with Ctrl-C at the prompt, in the thinking, in the answer, and while a long text is read. It judges nothing. Read what it prints: the answers must be Pontifex, the number where the counting stopped, and Marwick. It runs with `--temp 0`, so that the answers do not change from run to run.
+`terminal.py` holds conversations on a pseudo terminal, with Ctrl-C at the prompt, in the thinking, in the answer, and while a long text is read, with long and pasted questions, and with Ctrl-Z. It says WRONG where it can judge. Read the rest: the answers must be Pontifex, the number where the counting stopped, 7, Marwick, and 5. It runs with `--temp 0`, so that the answers do not change from run to run.
 
 ```sh
-python3 check/terminal.py ./mlx-blood $M
+python3 check/terminal.py ./mlx-blood $M      # with 1, 2, 3, or 4 at the end, only that part
 ```
 
 ## GPU time

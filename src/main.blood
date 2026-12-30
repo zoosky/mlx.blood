@@ -3,7 +3,8 @@
 ///                      [--temp T] [--top-p P] [--seed N]
 ///                      the answer to TEXT, or to stdin if that is -. The answer goes to stdout as it is made, the thinking of the
 ///                      model and the times go to stderr. Without -n, it ends after 8,192 tokens.
-///                      Without TEXT, every line of stdin is a question of one conversation.
+///                      Without TEXT, it is a conversation. On a terminal it has an editor, see editor.blood. Otherwise every line of
+///                      stdin is a question.
 ///                      Tokens are drawn with temperature 1 unless --temp is given. With --temp 0, it is always the most likely one.
 ///   mlx-blood tokenize DIR TEXTS [chat]
 ///                      the tokens of every text in the JSON list TEXTS, with chat as a question
@@ -198,7 +199,7 @@ priv fn generate(dir: str, ids: [u32], count: u64, plain: bool) needs { Mlx, std
     say(list(made))?
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Signals, std.sys.Poll } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Poll, std.sys.Tty } {
     let args = std.os.args()
     provide { Mlx } {
         try {

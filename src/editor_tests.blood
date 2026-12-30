@@ -1,0 +1,94 @@
+/// The keys, the text, and the rows of the editor. Needs no terminal.
+namespace mlx
+
+priv fn all_keys(mut k: Keys) -> Vec<Key> {
+    let out: Vec<Key> = []
+    while k.next() is .Some(x) { if x != Key.Nothing { out.push(x) } }
+    out
+}
+priv fn keys_of(bytes: str) -> Vec<Key> {
+    let k = Keys.new()
+    k.push(std.bytes.of_str(bytes))
+    all_keys(mut k)
+}
+/// The text after some keys, with a bar for the cursor.
+priv fn typed(bytes: str) -> str {
+    let e = Editor.new()
+    for k in keys_of(bytes) { e.press(k, 13) }
+    "${e.text[0..e.at]}|${e.text[e.at..e.text.len()]}"
+}
+
+test "bytes become keys" {
+    assert keys_of("ab\rä") == [Key.Text("ab"), Key.Enter, Key.Text("ä")]
+    assert keys_of("\u{1b}[A\u{1b}OB\u{1b}[1;5C\u{1b}[1;3D\u{1b}b\u{1b}[H\u{1b}[4~\u{1b}[3~") == [Key.Up, Key.Down, Key.WordRight, Key.WordLeft, Key.WordLeft, Key.Home, Key.End, Key.Delete]
+    assert keys_of("\n\u{1b}\r\u{1b}[27;2;13~\u{1b}[13;2u") == [Key.Line, Key.Line, Key.Line, Key.Line]
+    // Sequences that mean nothing here leave nothing behind.
+    assert keys_of("\u{1b}[I\u{1b}[?1;2cx\u{1b}[15~y\u{1b}z") == [Key.Text("x"), Key.Text("y")]
+    assert keys_of("\u{85}") == []
+    assert keys_of("\u{1a}\u{4}") == [Key.Stop, Key.Leave]
+}
+test "a paste is one text, without control characters" {
+    assert keys_of("\u{1b}[200~a\rb\r\nc\n\td\u{1b}[31m\u{7}\u{1b}[201~\r") == [Key.Text("a\nb\nc\n\td[31m"), Key.Enter]
+    assert keys_of("\u{1b}[200~not over\r") == []
+}
+test "a read can end anywhere" {
+    let bytes = "aß😀\u{1b}[1;5Cb\u{1b}[200~x\r\ny\r\u{1b}[201~\r"
+    let all = std.bytes.of_str(bytes)
+    for cut in 0u64..all.len() + 1 {
+        let k = Keys.new()
+        let text = ""
+        let count: u64 = 0
+        for part in [all[0..cut], all[cut..all.len()]] {
+            k.push(part)
+            for x in all_keys(mut k) {
+                if x is .Text(t) { text.push(t) } else { count += 1 }
+            }
+        }
+        assert text == "aß😀bx\ny\n"
+        assert count == 2
+    }
+}
+test "keys change the text" {
+    assert typed("one two\u{1b}b\u{1b}bX") == "X|one two"
+    assert typed("one two\u{17}\u{17}") == "|"
+    assert typed("one\ntwo\u{15}2") == "one\n2|"
+    assert typed("one\ntwo\u{1}\u{2}\u{1}\u{b}") == "|\ntwo"
+    assert typed("a👨‍👩‍👧e\u{301}\u{7f}\u{7f}") == "a|"
+    assert typed("a👨‍👩‍👧b\u{2}\u{2}\u{1b}[3~") == "a|b"
+    assert typed("\u{7f}\u{1b}[3~\u{1b}[D\u{1b}[C\u{1b}[A\u{1b}[B") == "|"
+    // Up and down keep the column where they can.
+    assert typed("abcd\nef\nghijk\u{1b}[A") == "abcd\nef|\nghijk"
+    assert typed("abcd\nef\nghi\u{2}\u{1b}[A\u{1b}[A") == "ab|cd\nef\nghi"
+    // 13 columns hold 10 characters of text.
+    assert typed("0123456789abcde\u{1b}[A") == "01234|56789abcde"
+    assert typed("0123456789ab\u{1b}[A\u{5}\u{1}\u{1b}[B") == "0123456789|ab"
+}
+test "rows never fill the last column" {
+    let (rows, row, col) = rows_of("0123456789", 10, 13)
+    assert rows == [Row { from: 0, to: 10 }]
+    assert (row, col) == (0, 10)
+    let (more, at, _c) = rows_of("0123456789a", 10, 13)
+    assert more == [Row { from: 0, to: 10 }, Row { from: 10, to: 11 }]
+    assert at == 1
+    // A wide character that does not fit goes to the next row. The end of a line does not make an empty one.
+    assert rows_of("012345678漢", 0, 13).0 == [Row { from: 0, to: 9 }, Row { from: 9, to: 12 }]
+    assert rows_of("0123456789\nb", 0, 13).0 == [Row { from: 0, to: 10 }, Row { from: 11, to: 12 }]
+    assert rows_of("a\n", 2, 13).0 == [Row { from: 0, to: 1 }, Row { from: 2, to: 2 }]
+    assert rows_of("", 0, 0).0.len() == 1
+}
+test "every byte is in one row and the cursor in the right one" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let parts = ["a", "bc ", "\n", "漢", "e\u{301}", "\t", "👨‍👩‍👧"]
+    let text = ""
+    for _i in 0u64..r.below(60) { text.push(parts[r.below(7)]) }
+    let cols = r.below(30)
+    let at: u64 = 0
+    while true {
+        let (rows, row, _col) = rows_of(text, at, cols)
+        for i in 1u64..rows.len() { assert rows[i].from == rows[i - 1].to || (rows[i].from == rows[i - 1].to + 1 && std.bytes.of_str(text)[rows[i - 1].to] == 10) }
+        assert rows[0].from == 0 && rows[rows.len() - 1].to == text.len()
+        assert at >= rows[row].from && at <= rows[row].to
+        if at == text.len() { break }
+        at = std.text.next_grapheme(text, at)
+    }
+}

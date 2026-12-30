@@ -39,7 +39,7 @@ The answer goes to stdout as it is made. The model thinks first, and that goes t
 | `--top-p P` | Draws only from the most likely tokens that together reach the probability P. 1 if not given, which is all tokens |
 | `--seed N` | Gives the same answer again. Without it, the seed is random and shown before the answer |
 
-In a conversation, every line is a question, and the model sees the questions and answers before it. Ctrl-C stops an answer, and Ctrl-D ends the conversation. A line on a terminal has at most 1,023 bytes, which is a limit of macOS: it takes no more, not even Enter, until some of the line is deleted. From a pipe, lines can be longer.
+In a conversation, the model sees the questions and answers before. Enter sends a question, Ctrl-C stops an answer, and Ctrl-D ends the conversation. A question can have many lines: a pasted text stays one question, and Alt-Enter or Ctrl-J begins a new line, as does Shift-Enter in terminals that tell it from Enter. The arrows, Home, End, Ctrl-A, E, K, U, and W work as in a shell. From a pipe, every line is a question.
 
 A question, its answer, and what came before have at most 128,000 tokens together. Reading that many takes over 9 minutes, and 32,000 take 47 seconds. All commands are listed at the top of `src/main.blood`.
 
@@ -56,6 +56,7 @@ A question, its answer, and what came before have at most 128,000 tokens togethe
 | `src/experts.blood` | The mixture of experts, with Metal functions between the packed products |
 | `src/mix.blood` | The depth mix, the norms, and the blend with a message, as Metal functions |
 | `src/chat.blood` | The chat format and the command `chat` |
+| `src/editor.blood` | The editor for the questions on a terminal |
 | `src/sampler.blood` | Draws the next token |
 | `src/tokenizer.blood` | Text to tokens and back |
 | `src/unicode.blood` | The classes of characters, written by `check/unicode.py` |
