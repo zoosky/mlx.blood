@@ -261,4 +261,4 @@ The rows that go token by token are those that test the new functions with the r
 ## Also open
 
 - Some runs are much slower, down to 1.5 tokens per second. It happened while other programs used the CPU, which fits, but was not proven. One run of step 6 made 13 tokens per second while a build and the Spotlight index had the load at 78. A minute later it made 45.
-- Does Ollama use the drafter of the model, and does it quantize the inputs of the experts? Without both answers its number is not a clean comparison.
+- Does Ollama quantize the inputs of the experts, and how much does its drafter add? Its model contains the drafter DFlash2 (seen on 2026-12-31), which would explain why its speed varies from 42 to 69. So its number is not a clean comparison. See [F013](/features/f013-drafting).
