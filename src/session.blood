@@ -50,6 +50,13 @@ pub fn Session.clear(mut c: Session) needs { Mlx } {
     c.ids = []
 }
 
+/// The bytes of the caches and the points.
+pub fn Session.bytes(c: Session) -> u64 {
+    let n = c.s.bytes()
+    for p in c.places { n += p.point.bytes() }
+    n
+}
+
 /// How many of the tokens `ids` need not be read again when a request goes on from here.
 pub fn Session.reach(c: Session, ids: [u32]) -> u64 {
     let same = agreeing(c.ids, ids)

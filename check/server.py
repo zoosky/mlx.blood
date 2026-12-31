@@ -124,6 +124,52 @@ def turns():
     check("each knows its own name", "Rosa" in names[4] and "Emil" not in names[4] and "Emil" in names[5] and "Rosa" not in names[5], str(names[4:]))
 
 
+def share():
+    """Several answers at once. Each must be the one that comes alone, and a long question must not stop the others."""
+    asks = ["Write 60 words about the sea.", "Write 60 words about bread.", "Count from 1 to 40, separated by commas."]
+    alone = [ask(q, max_tokens=120).choices[0].message.content for q in asks]
+    alone = [ask(q, max_tokens=120).choices[0].message.content for q in asks]
+    got, spans = {}, {}
+
+    def one(i):
+        at, text = [], ""
+        for c in ask(asks[i], stream=True, max_tokens=120):
+            if has_text(c):
+                at.append(time.time())
+            text += (c.choices[0].delta.content or "") if c.choices else ""
+        got[i], spans[i] = text, at
+
+    threads = [threading.Thread(target=one, args=(i,)) for i in range(3)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    check("three at once give the answers that each gives alone", [got[i] for i in range(3)] == alone)
+    check("they are written at the same time", max(a[0] for a in spans.values()) < min(a[-1] for a in spans.values()))
+
+    long_text = "The bridge at the old mill was closed for repairs on Monday morning. " * 330
+    t = time.time()
+    n = ask(long_text + "Say hi.", max_tokens=1).usage.prompt_tokens
+    single = time.time() - t
+    at, other = [], []
+
+    def read():
+        t = time.time()
+        ask("Now a different one. " + long_text + "Say hi.", max_tokens=1)
+        other.extend([t, time.time()])
+
+    reader = None
+    for c in ask("Write 500 words about the history of tea.", stream=True, max_tokens=400):
+        if has_text(c):
+            at.append(time.time())
+        if len(at) == 20 and not reader:
+            reader = threading.Thread(target=read)
+            reader.start()
+    reader.join()
+    gaps = [b - a for a, b in zip(at, at[1:])]
+    during = sum(other[0] < a < other[1] for a in at)
+    check("a long question does not stop an answer", max(gaps) < 1.5 and during > 3, f"{n} tokens, longest pause {max(gaps):.2f} s, {during} pieces meanwhile")
+    check("and is read about as fast as alone", other[1] - other[0] < 1.3 * single, f"{other[1] - other[0]:.1f} s, alone {single:.1f} s")
+
+
 def tool(name, about, **fields):
     return {"type": "function", "function": {"name": name, "description": about, "parameters": {"type": "object", "properties": {k: {"type": "string", "description": v} for k, v in fields.items()}, "required": list(fields)}}}
 
@@ -266,7 +312,7 @@ def line():
     threads = [threading.Thread(target=one, args=(n,)) for n in range(11, 17)]
     [t.start() for t in threads]
     [t.join() for t in threads]
-    check("six at once wait for each other", all(got[n] == str(n) for n in got) and len(got) == 6, str(got))
+    check("six at once get their own answers", all(got[n] == str(n) for n in got) and len(got) == 6, str(got))
     s = ask("Write a very long story about the sea.", stream=True, temperature=1)
     for _ in range(20):
         next(s)
@@ -299,7 +345,7 @@ def speed():
 
 
 try:
-    for part in (answers, talk, turns, tools, agent, long, errors, line, speed):
+    for part in (answers, talk, turns, share, tools, agent, long, errors, line, speed):
         if not PARTS or part.__name__ in PARTS:
             part()
     # After another program used the GPU, as chat in speed(), the first step takes up to 4 s, and nothing can stop a step.

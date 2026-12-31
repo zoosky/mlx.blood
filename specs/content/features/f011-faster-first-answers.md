@@ -11,7 +11,7 @@ lead: "Begin the first answer of a coding agent in about 4 seconds instead of 6 
 dependencies: ["f009", "f010"]
 acceptance:
   - text: "While the title of a session is written, the first token of another request comes at most 1 s later than without the title."
-    done: false
+    done: true
   - text: "A second session of OpenCode in the same project begins its first answer in under 1 s, with the title request."
     done: false
   - text: "Two conversations that take turns both go on from their points, and neither reads its earlier messages again."
@@ -19,9 +19,9 @@ acceptance:
   - text: "Changing between conversations gives the same bytes as each one alone, read in the same steps. `check` compares this."
     done: true
   - text: "The memory for conversations has a limit, and stays under it in 100 changes between conversations."
-    done: false
+    done: true
   - text: "One answer alone is as fast as before, within 3%."
-    done: false
+    done: true
 file_refs: ["server/engine.blood", "src/session.blood", "src/model.blood", "src/attn.blood", "src/shelf.blood", "src/shelf_tests.blood", "src/check.blood", "check/server.py"]
 related: ["e001", "f009", "f010"]
 ---
@@ -57,7 +57,7 @@ The times are calculated from the measurements of F010, not measured. E is the o
 ## Design
 
 1. **Several conversations.** Each has its own caches and points. A request goes to the one that it agrees with most. If none agrees, it gets a new one, and the one that was not used for the longest time is freed when the limit is reached.
-2. **Taking turns.** After each step the server chooses who is next. A request that has no token yet goes before those that write already. Among the others, each gets a token in turn. While two answers are written, each has half of the speed.
+2. **Taking turns.** After each step the server chooses who is next, see the results.
 3. **Keeping the beginning.** A point is saved where the first question begins, after the instructions and tools, if that is at least 1,024 tokens. A new conversation with the same beginning starts from a copy of it.
 
 **Memory:** the 8 visits that keep everything need 32 KB for each token, and a point 173 MB. So a kept beginning of 4,600 tokens takes about 320 MB. A conversation of 100,000 tokens takes 3.3 GB and its points. The limit has to count bytes, and not conversations.
@@ -70,20 +70,44 @@ Measured on 2026-12-31:
 - **They do not mix.** `check` lets two conversations change after every step, past the window of 1,023 tokens, and then goes back in each. All bytes equal those of each one alone. A version that sent every request to the first conversation failed the check, and one that chose the shorter match failed a unit test.
 - **In the server,** two conversations of 3 questions in turn each went on from their own point, and each knew its own name.
 
-The server holds 2 conversations until step 2 limits the bytes. That is enough for an agent and its title: the title no longer clears the conversation of the agent. Two conversations of 100,000 tokens would need about 8 GB with their points.
+## Results of steps 2 and 3
 
-It still ends one answer before it begins the next, so the first answer of OpenCode is not faster yet.
+Measured on 2026-12-31. Other programs used the Mac heavily, with a load of up to 60.
+
+- **First answer:** the first two requests of OpenCode from F010 were sent again, as it sent them, at the same time.
+
+| Session | Without the title | With the title | F010, with the title |
+| --- | --- | --- | --- |
+| 1 | 5.0 s | 5.6 s | 9.2 s |
+| 2 | 5.1 s | 5.6 s | 6.3 s |
+
+- The title costs 0.5 s now, and not 2.3 to 5.1 s. Reading took 5 s and not the 4 s of the plan, probably because of the load.
+- **Turns:** a step is a token or 512 tokens of a prompt, and the request that waited longest is next. Up to 4 answers are written in turn. Only the oldest unread prompt is read. While one of 4,966 tokens was read, another answer paused for 0.5 to 0.8 s at a time, and reading took 0.3 to 0.9 s longer than alone.
+- **Nothing mixes:** three answers at once are the same as each alone.
+- **One answer alone** is as fast as `chat`: 43.8 and 43.7 tokens per second.
+- **An error ends only its own answer.** In a copy that failed on purpose, the other answer stayed the same. The program gets the error in a stream, and a closed connection otherwise.
+- **The limit** is 8 GB, and `--cache GB` changes it. The conversations that were not used for the longest time go first, and never one in which an answer is written. A request that does not fit next to those waits. 100 new conversations under a limit of 1.5 GB stayed below it, and the count of the bytes equals that of MLX within 30 MB.
+
+**Two mistakes of before came out of that count:**
+
+- Each new conversation left 3 MB for ever, because its empty buffers were not freed.
+- After reading a prompt, the last 3 rows for the convolutions held the buffers of the whole step, 440 MB until the next token.
+
+**Limits:**
+
+- One conversation alone can go above the limit, when it is long enough.
+- Answers in turn share the speed. With two, each has about half.
+- A program that does not read its answer should no longer hold up the others. That was not tried.
 
 ## Risks
 
 - **Mixed conversations.** A mistake here would give one program the text of another. So the check compares bytes, with two conversations that change after every step.
 - **Speed.** A change between conversations could have cost time. Step 1 measured that it does not.
-- **Waiting.** A long question of one program stops the answers of the others until it is read, about 47 s for 32,000 tokens. Then turns are needed there too, for example a token for the others after each 512 tokens.
 
 ## Steps
 
 1. **Done.** Several conversations in memory, with the check, and the cost of a change.
-2. The limit for the memory.
-3. Taking turns.
+2. **Done.** The limit for the memory.
+3. **Done.** Taking turns.
 4. Keeping the beginning.
 5. OpenCode again, in the sandbox of F010.

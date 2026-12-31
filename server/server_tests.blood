@@ -145,6 +145,21 @@ test "calls in a whole answer and in a stream" {
     assert std.text.from_utf8_slice(s.out.view_of())?.contains(r#""finish_reason":"length""#)
 }
 
+priv fn write(at: u64) -> Turn { Turn { active: true, reading: false, at } }
+priv fn read(at: u64) -> Turn { Turn { active: true, reading: true, at } }
+test "the request that waited longest makes the next step" {
+    let none = Turn { active: false, reading: false, at: 0 }
+    assert whose([]) is .None
+    assert whose([none]) is .None
+    assert whose([write(3), write(1), write(2), none]) == .Some(1)
+    assert whose([write(3), read(0)]) == .Some(1)
+    // After a part of the prompt, the others are next.
+    assert whose([write(3), read(4)]) == .Some(0)
+    // Only the oldest reads.
+    assert whose([read(5), read(0)]) == .Some(0)
+    assert whose([read(5), read(0), write(4)]) == .Some(2)
+}
+
 test "only programs on this computer get in" {
     let kind = "application/json; charset=utf-8"
     assert refuse(8090, "127.0.0.1:8090", .None, true, kind) is .None

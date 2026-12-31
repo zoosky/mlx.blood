@@ -69,6 +69,14 @@ priv fn own_rows(a: Arr, from: [i32], to: [i32], shape: [i32], dtype: u32) -> Ar
     for x in to { at.push(x) }
     zeros(shape, dtype).put(a.slice(at), 0)
 }
+/// The inputs of the convolutions in buffers of their own. After a step of many tokens they are views that hold the buffers of all of its
+/// rows, 9 MB for each visit.
+pub fn Memory.own_taps(mut m: Memory) needs { Mlx } {
+    m.hk = own_rows(m.hk, [0, 0], [3, 1024], [4, 1024], BF16).slice([0, 0, 3, 1024])
+    m.hv = own_rows(m.hv, [0, 0], [3, 1024], [4, 1024], BF16).slice([0, 0, 3, 1024])
+    m.ha = own_rows(m.ha, [0, 0], [3, 2304], [4, 2304], BF16).slice([0, 0, 3, 2304])
+    m.hm = own_rows(m.hm, [0, 0], [3, 2304], [4, 2304], F32).slice([0, 0, 3, 2304])
+}
 /// A copy to go back to, for the caller to evaluate and keep. In a FULL layer the rows before the step stay in the buffers, so it needs
 /// only their number. A sliding window loses rows, so the copy has the last 1,023.
 pub fn Memory.saved(m: Memory, full: bool) -> Memory needs { Mlx } {
@@ -83,6 +91,12 @@ pub fn Memory.saved(m: Memory, full: bool) -> Memory needs { Mlx } {
         ha: own_rows(m.ha, [0, 0], [3, 2304], [4, 2304], BF16), hm: own_rows(m.hm, [0, 0], [3, 2304], [4, 2304], F32),
     }
 }
+/// The bytes of the buffers of keys and values with this many rows, and of 4 rows for each convolution. The memory comes in pages of 16 KB.
+priv fn buffers(rows: u64) -> u64 { (rows * 2048 + 16_383) / 16_384 * 32_768 + 114_688 }
+/// The bytes of the buffers, and of those of a copy.
+pub fn Memory.bytes(m: Memory) -> u64 { buffers(m.room.to_u64()) }
+pub fn Memory.saved_bytes(m: Memory, full: bool) -> u64 { buffers(if full { 1 } else { m.used.to_u64() + 1 }) }
+
 /// Goes back to a copy, which stays as it is. The arrays are views of it. A FULL layer takes its rows from `m`, which must have gone on from
 /// the copy.
 pub fn Memory.back(mut m: Memory, to: Memory, full: bool) needs { Mlx } {

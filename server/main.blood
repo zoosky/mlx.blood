@@ -1,7 +1,7 @@
 /// `mlx-blood-server DIR [--port N] [--effort NAME]`: the chat interface of OpenAI on 127.0.0.1.
 namespace mlx_server
 
-priv const USAGE: str = "usage: mlx-blood-server DIR [--port N] [--effort none|minimal|low|medium|high|xhigh|max]\n  --port 8090    the port on 127.0.0.1, 0 for a free one\n  --effort none  how much the model thinks when a request has no reasoning_effort"
+priv const USAGE: str = "usage: mlx-blood-server DIR [--port N] [--effort none|minimal|low|medium|high|xhigh|max] [--cache GB]\n  --port 8090    the port on 127.0.0.1, 0 for a free one\n  --effort none  how much the model thinks when a request has no reasoning_effort\n  --cache 8      the most GB for conversations in memory, next to the 21 GB of the model"
 /// The most bytes of a request.
 priv const BODY: u64 = 16_777_216
 
@@ -9,6 +9,7 @@ priv fn serve(args: [str]) needs { mlx.Mlx, std.sys.Host } fails { mlx.MlxError,
     if args.len() % 2 == 0 || args[0].starts_with("-") { fail mlx.MlxError { message: USAGE } }
     let port: u16 = 8090
     let effort = "none"
+    let cache: u64 = 8
     let i: u64 = 1
     while i + 1 < args.len() {
         match args[i] {
@@ -18,6 +19,10 @@ priv fn serve(args: [str]) needs { mlx.Mlx, std.sys.Host } fails { mlx.MlxError,
                 port = n.to_u16()
             }
             "--effort" => { effort = args[i + 1].clone() }
+            "--cache" => {
+                cache = mlx.number(args[i + 1])?
+                if cache == 0 || cache > 1000 { fail mlx.MlxError { message: "--cache must be from 1 to 1000" } }
+            }
             _ => fail mlx.MlxError { message: USAGE }
         }
         i += 2
@@ -27,7 +32,7 @@ priv fn serve(args: [str]) needs { mlx.Mlx, std.sys.Host } fails { mlx.MlxError,
     let _ = mlx.chat_start(tok, "", effort)?
     mlx.mlx_open()?
     let model = mlx.Model.open(mlx.Weights.open(args[0])?)?
-    let state = std.sync.Shared.new_mutex<Engine>(Engine.new(move tok, move model, effort, "${mlx.random_seed()?}"))
+    let state = std.sync.Shared.new_mutex<Engine>(Engine.new(move tok, move model, effort, "${mlx.random_seed()?}", cache * 1_000_000_000))
     defer std.sync.Shared.release_mutex<Engine>(move state)
     let stop = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
     defer { stop.close() ?? () }

@@ -189,10 +189,10 @@ priv fn check_talks(m: Model, ids: [u32]) needs { Mlx, std.sys.Fs, std.sys.Stdio
         alone.push(read_on(m, mut c, texts[k], sizes[k])?)
         c.clear()
     }
-    let h = Shelf.new(2, 2)
+    let h = Shelf.new(2, 2, 100_000_000_000)
     let at: Vec<u64> = [0, 0]
     for k in 0u64..2 {
-        let (i, n) = h.start(texts[k])?
+        let (i, n) = h.start(texts[k], [])? ?? (9u64, 9u64)
         if i != k || n != 0 { fail MlxError { message: "a new conversation did not get a place of its own" } }
         // The place is free as long as nothing was read.
         let end = sizes[k][0]
@@ -212,16 +212,34 @@ priv fn check_talks(m: Model, ids: [u32]) needs { Mlx, std.sys.Fs, std.sys.Stdio
         let n = sizes[k][0]
         let ask = texts[k][0..n + sizes[k][1]].to_vec()
         ask.push(if texts[k][ask.len()] == 5 { 6 } else { 5 })
-        let (i, had) = h.start(ask)?
+        let (i, had) = h.start(ask, [])? ?? (9u64, 9u64)
         if i != k || had != n { fail MlxError { message: "a request with $n known tokens went to conversation $i with $had" } }
         if read_on(m, mut h.seats[k].session, texts[k], sizes[k][1..sizes[k].len()])? != alone[k][1..alone[k].len()].to_vec() { fail MlxError { message: "going back in conversation $k gives other numbers" } }
     }
     // A third one takes the place of the one that was used first, and leaves the other.
-    let (third, _) = h.start(ids[40..90])?
-    let (kept, had) = h.start(texts[0][0..at[0]])?
+    let (third, _) = h.start(ids[40..90], [])? ?? (9u64, 9u64)
+    let (kept, had) = h.start(texts[0][0..at[0]], [])? ?? (9u64, 9u64)
     if third != 1 || kept != 0 || had != at[0] { fail MlxError { message: "a third conversation took the wrong place" } }
     h.clear()
     if mlx_active() > before + 50_000_000 { fail MlxError { message: "the conversations left ${(mlx_active() - before) / 1_000_000} MB" } }
+    // New conversations one after another stay under the limit, and the count of the bytes is right.
+    let small = Shelf.new(99, 2, 1_500_000_000)
+    let most: u64 = 0
+    for n in 0u64..100 {
+        let ask: Vec<u32> = [(1000 + n * 7).to_u32()]
+        for x in ids[0..39] { ask.push(x) }
+        let (i, had) = small.start(ask, [])? ?? (9u64, 9u64)
+        if had != 0 { fail MlxError { message: "conversation $n is not new" } }
+        small.seats[i].session.read(m, ask)?
+        small.seats[i].session.save()?
+        small.fit([i], 0)
+        let real = mlx_active() - std.num.min(before, mlx_active())
+        most = std.num.max(most, real)
+        if small.bytes() > small.limit || real > small.limit + 30_000_000 { fail MlxError { message: "$n conversations take ${real / 1_000_000} MB, and by the count ${small.bytes() / 1_000_000}" } }
+        if real > small.bytes() + 30_000_000 || small.bytes() > real + 30_000_000 { fail MlxError { message: "the count of the bytes is ${small.bytes() / 1_000_000} MB, and MLX has ${real / 1_000_000}" } }
+    }
+    if most < 700_000_000 { fail MlxError { message: "only ${most / 1_000_000} MB of the limit are used" } }
+    small.clear()
     say("ok     conversations: two that take turns give the same numbers as each alone")?
 }
 

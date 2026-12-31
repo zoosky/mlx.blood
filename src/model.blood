@@ -192,10 +192,12 @@ pub fn Model.open(w: Weights) -> Model needs { Mlx, std.sys.Fs } fails { MlxErro
 }
 
 pub fn Stream.new() -> Stream needs { Mlx } {
+    let mark = mlx_mark()
     let mem: Vec<Memory> = []
     for _v in 0u64..VISITS {
         mem.push(Memory.new())
     }
+    mlx_release(mark)
     Stream { pos: 0, plain: false, mem, tracing: false, trace: [] }
 }
 
@@ -266,6 +268,7 @@ pub fn Model.step(m: Model, mut s: Stream, ids: [u32], all: bool) -> Arr needs {
         let sums = experts(l.moe, min, t, s.plain)
         let cm = convolve(sums, mem.hm, l.mlp_taps, t)
         mem.hm = cm.1
+        if t > 16 { mem.own_taps() }
         s.mem[v] = mem
         let _old = stack.pop() ?? base
         stack.push(run.add(cm.0).rounded())
@@ -329,8 +332,20 @@ pub fn Stream.held(s: Stream) -> Vec<Arr> {
     out
 }
 
+/// The bytes of its buffers.
+pub fn Stream.bytes(s: Stream) -> u64 {
+    let n: u64 = 0
+    for x in s.mem { n += x.bytes() }
+    n
+}
+
 /// A place in a stream to go back to.
 pub struct Point { pub pos: u64, mem: Vec<Memory> }
+pub fn Point.bytes(p: Point) -> u64 {
+    let n: u64 = 0
+    for v in 0u64..VISITS { n += p.mem[v].saved_bytes(visit_layer(v) % 6 == 5) }
+    n
+}
 
 /// Saves where the stream is. `Point.free` gives the memory back.
 pub fn Stream.save(s: Stream) -> Point needs { Mlx } fails { MlxError } {

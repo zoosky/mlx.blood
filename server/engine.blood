@@ -1,11 +1,13 @@
-/// The requests, of which the oldest one is answered and the others wait. Nothing here runs on another thread: `Engine.pull` makes one step,
+/// The requests, of which some are answered in turn and the others wait. Nothing here runs on another thread: `Engine.pull` makes one step,
 /// a token or a part of a prompt, and then the server looks after its connections.
 namespace mlx_server
 
-/// The most requests at once, with the one that is answered.
+/// The most requests at once, with those that are answered.
 pub const LINE: u64 = 64
-/// Conversations in memory, for example that of a coding agent and its question for a title.
-priv const TALKS: u64 = 2
+/// The most answers that are written in turn.
+priv const ACTIVE: u64 = 4
+/// The most conversations in memory. Most often the limit of the bytes comes first.
+priv const TALKS: u64 = 16
 /// Saved points of each conversation.
 priv const POINTS: u64 = 4
 /// The most bytes for one write. The queue of a connection has 256 KB.
@@ -22,7 +24,12 @@ priv struct Job {
     call: str
     /// The token that was made last, and that the model has not read.
     last: Option<u32>
-    begun: bool
+    /// The number of its conversation, once it has one.
+    seat: Option<u64>
+    /// Of the clock, at its last step.
+    turn: u64
+    /// How many other requests were asked for their output since this one was. A program that does not read is not asked.
+    missed: u64
     done: bool
     /// Ends the connection, because something went wrong after the answer had begun.
     broken: bool
@@ -35,8 +42,8 @@ pub struct Engine {
     tok: mlx.Tokenizer
     model: mlx.Model
     shelf: mlx.Shelf
-    /// The number of the conversation that the first request goes on with.
-    seat: u64
+    /// Counts the steps.
+    clock: u64
     jobs: Vec<Job>
     /// How much the model thinks when a request does not say it.
     pub effort: str
@@ -44,8 +51,8 @@ pub struct Engine {
     boot: str
 }
 
-pub fn Engine.new(move tok: mlx.Tokenizer, move model: mlx.Model, effort: str, boot: str) -> Engine needs { mlx.Mlx } {
-    Engine { tok: move tok, model: move model, shelf: mlx.Shelf.new(TALKS, POINTS), seat: 0, jobs: [], effort: effort.clone(), boot: boot.clone() }
+pub fn Engine.new(move tok: mlx.Tokenizer, move model: mlx.Model, effort: str, boot: str, limit: u64) -> Engine needs { mlx.Mlx } {
+    Engine { tok: move tok, model: move model, shelf: mlx.Shelf.new(TALKS, POINTS, limit), clock: 0, jobs: [], effort: effort.clone(), boot: boot.clone() }
 }
 pub fn Engine.waiting(en: Engine) -> u64 { en.jobs.len() }
 
@@ -58,7 +65,7 @@ pub fn Engine.add(mut en: Engine, id: u64, body: [u8], created: i64, seed: u64) 
     en.jobs.push(Job {
         id, by: mlx.Sampler.new(ask.temp, ask.top_p, ask.seed ?? seed), answer, stops: Stops.new(ask.stops),
         reply: Reply.new("chatcmpl-${en.boot}-$id", created, stream, ask.usage, ask.prompt.len()),
-        ask, call: "", last: .None, begun: false, done: false, broken: false, sent: 0, came: std.perf.now_ns(), first: 0,
+        ask, call: "", last: .None, seat: .None, turn: 0, missed: 0, done: false, broken: false, sent: 0, came: std.perf.now_ns(), first: 0,
     })
     stream
 }
@@ -75,11 +82,54 @@ pub fn Engine.drop(mut en: Engine, id: u64) needs { std.sys.Stdio } {
     }
 }
 
-/// Makes a step if the request is the first one, and hands out what there is for it.
+/// The conversations in which answers are written.
+priv fn Engine.busy(en: Engine) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for x in en.jobs { if !x.done { if x.seat is .Some(k) { out.push(k) } } }
+    out
+}
+/// Gives the next requests in the line a conversation, as long as there is room.
+priv fn Engine.admit(mut en: Engine) needs { mlx.Mlx, std.sys.Stdio } {
+    for i in 0u64..en.jobs.len() {
+        if en.jobs[i].done || en.jobs[i].seat is .Some(_) { continue }
+        let busy = en.busy()
+        if busy.len() >= ACTIVE { return }
+        try {
+            let (seat, cached) = en.shelf.start(en.jobs[i].ask.prompt, busy)? ?? return
+            en.jobs[i].seat = .Some(seat)
+            en.jobs[i].reply.cached = cached
+        } catch { mlx.MlxError { message } => en.fail_job(i, message) }
+    }
+}
+
+/// What the choice of the next step needs to know of a request.
+@derive(Copy)
+pub struct Turn { pub active: bool, pub reading: bool, pub at: u64 }
+/// The request that makes the next step: the one that waited longest. Of those that still read their prompt, only the oldest takes part,
+/// because two that read in turn would both be late.
+pub fn whose(turns: [Turn]) -> Option<u64> {
+    let best = turns.len()
+    let reader = false
+    for i in 0u64..turns.len() {
+        let t = turns[i]
+        if !t.active || (t.reading && reader) { continue }
+        if t.reading { reader = true }
+        if best == turns.len() || t.at < turns[best].at { best = i }
+    }
+    if best < turns.len() { .Some(best) } else { .None }
+}
+
+/// Makes a step if it is the turn of the request, and hands out what there is for it.
 pub fn Engine.pull(mut en: Engine, id: u64, mut out: std.bytes.Bytes) -> http.PullStep needs { mlx.Mlx, std.sys.Fs, std.sys.Stdio } {
     let .Some(i) = en.find(id) else { return http.PullStep.Abort }
+    for j in 0u64..en.jobs.len() { en.jobs[j].missed = if i == j { 0 } else { en.jobs[j].missed + 1 } }
+    en.admit()
     // The beginning of a stream goes out before the first step, which can take long.
-    if i == 0 && !en.jobs[0].done && en.jobs[0].reply.out.len() == 0 { en.step() }
+    if en.jobs[i].reply.out.len() == 0 {
+        let late = 3 * en.jobs.len()
+        let turns: Vec<Turn> = [Turn { active: x.seat is .Some(_) && !x.done && x.missed <= late, reading: x.last is .None, at: x.turn } for x in en.jobs]
+        if whose(turns) == .Some(i) { en.step(i) }
+    }
     if en.jobs[i].broken { return http.PullStep.Abort }
     let from = en.jobs[i].sent
     let all = en.jobs[i].reply.out.len()
@@ -96,82 +146,82 @@ pub fn Engine.pull(mut en: Engine, id: u64, mut out: std.bytes.Bytes) -> http.Pu
     http.PullStep.Wait
 }
 
-priv fn Engine.step(mut en: Engine) needs { mlx.Mlx, std.sys.Fs, std.sys.Stdio } {
-    try { en.compute()? } catch {
-        mlx.MlxError { message } => {
-            std.sys.Stdio.eprintln("${en.jobs[0].reply.id}: $message")
-            // The caches may be half of a step ahead. The other conversations go too, because the memory may be full.
-            en.shelf.clear()
-            en.jobs[0].done = true
-            if en.jobs[0].ask.stream { en.jobs[0].reply.out.push_str("data: ${error_json(500, message, "")}\n\n") } else { en.jobs[0].broken = true }
-        }
-    }
+/// Ends the answer of a request with an error. The others go on.
+priv fn Engine.fail_job(mut en: Engine, i: u64, message: str) needs { mlx.Mlx, std.sys.Stdio } {
+    std.sys.Stdio.eprintln("${en.jobs[i].reply.id}: $message")
+    // Its caches may be half of a step ahead.
+    let busy = en.busy()
+    en.shelf.fail_at(en.jobs[i].seat, busy)
+    en.jobs[i].done = true
+    if en.jobs[i].ask.stream { en.jobs[i].reply.out.push_str("data: ${error_json(500, message, "")}\n\n") } else { en.jobs[i].broken = true }
+}
+priv fn Engine.step(mut en: Engine, i: u64) needs { mlx.Mlx, std.sys.Fs, std.sys.Stdio } {
+    en.clock += 1
+    en.jobs[i].turn = en.clock
+    try { en.compute(i)? } catch { mlx.MlxError { message } => en.fail_job(i, message) }
 }
 
 /// Reads a part of the prompt, or the last token. When everything is read, makes the next token.
-priv fn Engine.compute(mut en: Engine) needs { mlx.Mlx, std.sys.Fs, std.sys.Stdio } fails { mlx.MlxError } {
-    if en.jobs[0].last is .Some(id) {
-        en.shelf.seats[en.seat].session.read(en.model, [id])?
+priv fn Engine.compute(mut en: Engine, i: u64) needs { mlx.Mlx, std.sys.Fs, std.sys.Stdio } fails { mlx.MlxError } {
+    let k = en.jobs[i].seat ?? fail mlx.MlxError { message: "a request has no conversation" }
+    if en.jobs[i].last is .Some(id) {
+        en.shelf.seats[k].session.read(en.model, [id])?
     } else {
-        let all = en.jobs[0].ask.prompt.len()
-        if !en.jobs[0].begun {
-            en.jobs[0].begun = true
-            let (seat, cached) = en.shelf.start(en.jobs[0].ask.prompt)?
-            en.seat = seat
-            en.jobs[0].reply.cached = cached
-        }
-        let at = en.shelf.seats[en.seat].session.ids.len()
+        let all = en.jobs[i].ask.prompt.len()
+        let at = en.shelf.seats[k].session.ids.len()
         let end = std.num.min(at + mlx.CHUNK, all)
-        if at < end { en.shelf.seats[en.seat].session.read(en.model, en.jobs[0].ask.prompt[at..end])? }
+        if at < end { en.shelf.seats[k].session.read(en.model, en.jobs[i].ask.prompt[at..end])? }
         if end < all { return }
-        en.shelf.seats[en.seat].session.save()?
+        en.shelf.seats[k].session.save()?
+        let busy = en.busy()
+        en.shelf.fit(busy, 0)
     }
-    let id = en.jobs[0].by.next(en.shelf.seats[en.seat].session.logits ?? fail mlx.MlxError { message: "there are no logits" })?
-    if en.jobs[0].reply.made == 0 { en.jobs[0].first = std.perf.now_ns() }
-    en.accept(id)
+    let id = en.jobs[i].by.next(en.shelf.seats[k].session.logits ?? fail mlx.MlxError { message: "there are no logits" })?
+    if en.jobs[i].reply.made == 0 { en.jobs[i].first = std.perf.now_ns() }
+    en.accept(i, id)
 }
 
-/// Adds a token to the answer of the first request, and ends it when it is over.
-priv fn Engine.accept(mut en: Engine, id: u32) needs { std.sys.Stdio } {
-    en.jobs[0].last = .Some(id)
-    let before = en.jobs[0].answer.part
-    let calling = en.jobs[0].answer.calling
-    let piece = en.jobs[0].answer.take(en.tok, id)
-    en.put(before, calling, piece)
+/// Adds a token to the answer of a request, and ends it when it is over.
+priv fn Engine.accept(mut en: Engine, i: u64, id: u32) needs { std.sys.Stdio } {
+    en.jobs[i].last = .Some(id)
+    let before = en.jobs[i].answer.part
+    let calling = en.jobs[i].answer.calling
+    let piece = en.jobs[i].answer.take(en.tok, id)
+    en.put(i, before, calling, piece)
     // Every special token ends a call.
-    if calling && id >= en.tok.first_special { en.close_call() }
-    if id == en.jobs[0].answer.stop { return en.end("stop") }
-    en.jobs[0].reply.made += 1
-    if en.jobs[0].stops.hit || (en.jobs[0].reply.calls.len() > 0 && !en.jobs[0].ask.many) { return en.end("stop") }
-    if en.jobs[0].reply.made >= en.jobs[0].ask.limit {
-        let left = en.jobs[0].answer.finish()
-        let part = en.jobs[0].answer.part.clone()
-        let open = en.jobs[0].answer.calling
-        en.put(part, open, left)
-        en.close_call()
-        en.end("length")
+    if calling && id >= en.tok.first_special { en.close_call(i) }
+    if id == en.jobs[i].answer.stop { return en.end(i, "stop") }
+    en.jobs[i].reply.made += 1
+    if en.jobs[i].stops.hit || (en.jobs[i].reply.calls.len() > 0 && !en.jobs[i].ask.many) { return en.end(i, "stop") }
+    if en.jobs[i].reply.made >= en.jobs[i].ask.limit {
+        let left = en.jobs[i].answer.finish()
+        let part = en.jobs[i].answer.part.clone()
+        let open = en.jobs[i].answer.calling
+        en.put(i, part, open, left)
+        en.close_call(i)
+        en.end(i, "length")
     }
 }
-priv fn Engine.put(mut en: Engine, part: mlx.Part, calling: bool, text: str) {
+priv fn Engine.put(mut en: Engine, i: u64, part: mlx.Part, calling: bool, text: str) {
     if calling {
-        en.jobs[0].call.push(text)
+        en.jobs[i].call.push(text)
     } else if part == mlx.Part.Text {
-        let ready = en.jobs[0].stops.push(text)
-        en.jobs[0].reply.say(ready)
-    } else if part == mlx.Part.Aside { en.jobs[0].reply.think(text) }
+        let ready = en.jobs[i].stops.push(text)
+        en.jobs[i].reply.say(ready)
+    } else if part == mlx.Part.Aside { en.jobs[i].reply.think(text) }
 }
 /// Hands out the call that the model has written. If it was cut off, is no JSON, or no tools were offered, it is text.
-priv fn Engine.close_call(mut en: Engine) {
-    let raw = std.mem.take(mut en.jobs[0].call)
+priv fn Engine.close_call(mut en: Engine, i: u64) {
+    let raw = std.mem.take(mut en.jobs[i].call)
     if raw == "" { return }
-    if en.jobs[0].ask.tools && call_of(raw) is .Some(c) { en.jobs[0].reply.call(c) } else { en.jobs[0].reply.say(raw) }
+    if en.jobs[i].ask.tools && call_of(raw) is .Some(c) { en.jobs[i].reply.call(c) } else { en.jobs[i].reply.say(raw) }
 }
-priv fn Engine.end(mut en: Engine, reason: str) needs { std.sys.Stdio } {
-    let rest = en.jobs[0].stops.finish()
-    en.jobs[0].reply.say(rest)
-    en.jobs[0].reply.end(reason)
-    en.jobs[0].done = true
-    let j = en.jobs[0]
+priv fn Engine.end(mut en: Engine, i: u64, reason: str) needs { std.sys.Stdio } {
+    let rest = en.jobs[i].stops.finish()
+    en.jobs[i].reply.say(rest)
+    en.jobs[i].reply.end(reason)
+    en.jobs[i].done = true
+    let j = en.jobs[i]
     let now = std.perf.now_ns()
     let speed = if j.reply.made > 1 && now > j.first { ", ${std.f64.round((j.reply.made - 1).to_f64() * 1e10f64 / (now - j.first).to_f64()) / 10.0f64} per second" } else { "" }
     std.sys.Stdio.eprintln("${j.reply.id}: ${j.reply.asked} tokens, ${j.reply.cached} of them in the caches, first token after ${std.f64.round(mlx.ms(j.came, j.first)) / 1000.0f64} s, answer ${j.reply.made} tokens$speed, $reason")

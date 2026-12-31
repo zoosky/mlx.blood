@@ -7,42 +7,90 @@ priv struct Seat {
     used: u64
 }
 
-pub struct Shelf { pub seats: Vec<Seat>, clock: u64, most: u64, points: u64 }
+/// What a new conversation needs without its tokens, what a token needs in the 8 visits that keep everything, and a point.
+priv const EMPTY: u64 = 420_000_000
+priv const TOKEN: u64 = 32_768
+priv const POINT: u64 = 173_000_000
 
-/// Holds at most `most` conversations, with `points` places to go on from in each.
-pub fn Shelf.new(most: u64, points: u64) -> Shelf { Shelf { seats: [], clock: 0, most, points } }
+/// `limit` is in bytes.
+pub struct Shelf { pub seats: Vec<Seat>, clock: u64, most: u64, points: u64, pub limit: u64 }
 
-/// What there is to know of a conversation for the choice: how many tokens of the request it has, how many it holds, and when it was used.
+/// Holds at most `most` conversations with `points` places to go on from in each, and frees old ones to stay under `limit` bytes.
+pub fn Shelf.new(most: u64, points: u64, limit: u64) -> Shelf { Shelf { seats: [], clock: 0, most, points, limit } }
+
+/// What there is to know of a conversation for the choice: how many tokens of the request it has, how many it holds, when it was used, and
+/// whether an answer is written there.
 @derive(Copy)
-pub struct Offer { pub reach: u64, pub held: u64, pub used: u64 }
+pub struct Offer { pub reach: u64, pub held: u64, pub used: u64, pub busy: bool }
 
 /// The number of the conversation that a request goes to. `offers.len()` stands for a new one.
 /// That is the one with most of its tokens. If none has any, it is an empty one, a new one, or the one that was not used for the longest time.
-pub fn choose(offers: [Offer], most: u64) -> u64 {
+/// There is none when an answer is written in each.
+pub fn choose(offers: [Offer], most: u64) -> Option<u64> {
     let best = offers.len()
     for i in 0u64..offers.len() {
-        if offers[i].reach > 0 && (best == offers.len() || offers[i].reach > offers[best].reach) { best = i }
+        if !offers[i].busy && offers[i].reach > 0 && (best == offers.len() || offers[i].reach > offers[best].reach) { best = i }
     }
-    if best < offers.len() { return best }
-    for i in 0u64..offers.len() { if offers[i].held == 0 { return i } }
-    if offers.len() < most || offers.is_empty() { return offers.len() }
-    let old: u64 = 0
-    for i in 1u64..offers.len() { if offers[i].used < offers[old].used { old = i } }
-    old
+    if best < offers.len() { return .Some(best) }
+    for i in 0u64..offers.len() { if !offers[i].busy && offers[i].held == 0 { return .Some(i) } }
+    if offers.len() < most { return .Some(offers.len()) }
+    oldest(offers)
+}
+/// The conversation that was not used for the longest time, of those that hold something and are not busy.
+pub fn oldest(offers: [Offer]) -> Option<u64> {
+    let old = offers.len()
+    for i in 0u64..offers.len() {
+        if !offers[i].busy && offers[i].held > 0 && (old == offers.len() || offers[i].used < offers[old].used) { old = i }
+    }
+    if old < offers.len() { .Some(old) } else { .None }
+}
+
+priv fn has(list: [u64], x: u64) -> bool {
+    for y in list { if y == x { return true } }
+    false
+}
+priv fn Shelf.offers(h: Shelf, ids: [u32], busy: [u64]) -> Vec<Offer> {
+    let out: Vec<Offer> = []
+    for i in 0u64..h.seats.len() { out.push(Offer { reach: h.seats[i].session.reach(ids), held: h.seats[i].session.ids.len(), used: h.seats[i].used, busy: has(busy, i) }) }
+    out
+}
+pub fn Shelf.bytes(h: Shelf) -> u64 {
+    let n: u64 = 0
+    for x in h.seats { n += x.session.bytes() }
+    n
+}
+/// Frees old conversations until `more` bytes fit under the limit too, or only busy ones are left.
+pub fn Shelf.fit(mut h: Shelf, busy: [u64], more: u64) needs { Mlx } {
+    while h.bytes() + more > h.limit {
+        let i = oldest(h.offers([], busy)) ?? return
+        h.seats[i].session.clear()
+    }
 }
 
 /// Finds the conversation for the tokens of a request, and goes to the last place that agrees with them.
-/// Returns its number, which stays the same, and how many of the tokens it has read already.
-pub fn Shelf.start(mut h: Shelf, ids: [u32]) -> (u64, u64) needs { Mlx } fails { MlxError } {
-    let offers: Vec<Offer> = []
-    for x in h.seats { offers.push(Offer { reach: x.session.reach(ids), held: x.session.ids.len(), used: x.used }) }
-    let i = choose(offers, h.most)
+/// Returns its number, which stays the same, and how many of the tokens it has read already. Answers are written in the conversations `busy`.
+/// There is none when the request has to wait for one of them, for a place or for memory. If nothing is busy, there always is one.
+pub fn Shelf.start(mut h: Shelf, ids: [u32], busy: [u64]) -> Option<(u64, u64)> needs { Mlx } fails { MlxError } {
+    let i = choose(h.offers(ids, busy), h.most) ?? return .None
+    let had = if i < h.seats.len() { h.seats[i].session.reach(ids) } else { 0 }
+    let more = (ids.len() - had) * TOKEN + POINT + (if had == 0 { EMPTY } else { 0 })
+    let held = if had == 0 { 0 } else { h.seats[i].session.bytes() }
+    for b in busy { held += h.seats[b].session.bytes() }
+    if busy.len() > 0 && held + more > h.limit { return .None }
     if i == h.seats.len() { h.seats.push(Seat { session: Session.new(h.points), used: 0 }) }
+    if had == 0 { h.seats[i].session.clear() }
+    let mine = busy.to_vec()
+    mine.push(i)
+    h.fit(mine, more)
     h.clock += 1
     h.seats[i].used = h.clock
     let n = h.seats[i].session.start(ids)?
-    (i, n)
+    .Some((i, n))
 }
 
+/// Forgets the conversation `at` after an error, and all that are not busy, because the memory may be full.
+pub fn Shelf.fail_at(mut h: Shelf, at: Option<u64>, busy: [u64]) needs { Mlx } {
+    for i in 0u64..h.seats.len() { if at == .Some(i) || !has(busy, i) { h.seats[i].session.clear() } }
+}
 /// Forgets all conversations.
 pub fn Shelf.clear(mut h: Shelf) needs { Mlx } { for i in 0u64..h.seats.len() { h.seats[i].session.clear() } }

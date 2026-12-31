@@ -52,14 +52,15 @@ curl http://127.0.0.1:8090/v1/chat/completions -H 'Content-Type: application/jso
   -d '{"messages": [{"role": "user", "content": "Name three rivers in India."}]}'
 ```
 
-It has the chat interface of OpenAI, whole and streamed, for programs on this Mac only. A program needs the address with `/v1` and any key. The answers come one after another, and other requests wait in line. When a program sends a conversation again with one more question, only the new part is read.
+It has the chat interface of OpenAI, whole and streamed, for programs on this Mac only. A program needs the address with `/v1` and any key. Up to 4 answers are written in turn, and more requests wait. When a program sends a conversation again with one more question, only the new part is read.
 
 | Option | Meaning |
 | --- | --- |
 | `--port N` | 8090 if not given |
 | `--effort NAME` | How much the model thinks when a request has no `reasoning_effort`. `none` if not given |
+| `--cache GB` | The most memory for conversations, so that they need not be read again. 8 if not given |
 
-The thinking comes in `reasoning_content`. Tools work, with `tool_choice` as `auto` or `none`. What would change the answer and is not supported, such as `n`, `response_format`, or a forced call, gets an error. Unknown fields are ignored. The coding agent OpenCode works with it, see [F010](specs/content/features/f010-coding-agent.md) for its settings. It takes as much memory as `mlx-blood`, and for each of the 2 conversations that it keeps in memory up to 0.7 GB for its places to go on from, so do not run both next to other large models.
+The thinking comes in `reasoning_content`. Tools work, with `tool_choice` as `auto` or `none`. What would change the answer and is not supported, such as `n`, `response_format`, or a forced call, gets an error. Unknown fields are ignored. The coding agent OpenCode works with it, see [F010](specs/content/features/f010-coding-agent.md) for its settings. It takes as much memory as `mlx-blood`, and the conversations. A single long one can go above the limit of `--cache`. Do not run both next to other large models.
 
 ## Source
 

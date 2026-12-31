@@ -114,7 +114,7 @@ Measured on 2026-12-30 with `check/server.py`, which uses the package `openai` 3
 - **Answers:** with temperature 0, the server gives the text that `chat` gives, whole and as a stream. A conversation of 3 questions works, without the thinking in what the program sends back. Each question goes on from the point before.
 - **Long conversations:** the first piece of a follow-up comes 0.27 s after the request, with 11,211 tokens before it.
 - **Speed:** 42.8 tokens per second, and `chat` 43.3, each the best of 3 runs. One of the 3 runs of the server was at 29.8, while the load of the Mac was at 15.
-- **Line:** 6 requests at once get their own answers one after another. After a program closes its connection, the next answer begins within 0.5 s, also while a long question is read.
+- **Line:** 6 requests at once get their own answers, one after another. Since [F011](/features/f011-faster-first-answers), up to 4 are written in turn. After a program closes its connection, the next answer begins within 0.5 s, also while a long question is read.
 - **Refused:** wrong JSON, too many tokens or bytes, another `Host`, any `Origin`, and other types of content. The server goes on after each.
 - **Ctrl-C** ends it within about a second, also during an answer.
 
@@ -123,8 +123,7 @@ Measured on 2026-12-30 with `check/server.py`, which uses the package `openai` 3
 **Limits:**
 
 - Also with the effort `none`, the model sometimes thinks before it answers. A program that shows only `content` then shows nothing for a while.
-- A program that does not read its answer holds up the others for up to 30 seconds, which is the limit of the package `http` for a write.
-- When MLX fails during a stream, the program gets an error in the stream. Without a stream, the connection closes, because the status 200 is sent already. Neither was tried.
+- When MLX fails during a stream, the program gets an error in the stream. Without a stream, the connection closes, because the status 200 is sent already.
 - After another program used the GPU with a large model, the next answer pauses once, for 2.4 to 2.8 s in 2 tries. Probably macOS has to make the 21 GB available to the GPU again. Ctrl-C waits for that step too, and then took up to 5.7 s.
 - Fields that the server does not know are ignored, such as `top_k`.
 
