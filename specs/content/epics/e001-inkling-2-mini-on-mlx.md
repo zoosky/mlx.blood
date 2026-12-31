@@ -5,7 +5,7 @@ alias: "e001"
 state: "in_progress"
 date: 2026-12-28
 lead: "From a verified forward pass that takes token IDs to a program you can talk to."
-related: ["f001", "f002", "f003", "f004", "f005", "f006", "f007", "f008", "f009", "0004"]
+related: ["f001", "f002", "f003", "f004", "f005", "f006", "f007", "f008", "f009", "f010", "0004"]
 ---
 
 ## Problem
@@ -29,6 +29,7 @@ Inkling 2 Mini runs in llama.blood only on NVIDIA GPUs. mlx.blood runs it on a M
 | F007 | Sampling. Done |
 | F008 | A line editor for the questions. Done |
 | F009 | A server for other programs, with tool calls. Done |
+| F010 | A real coding agent, OpenCode, on the server. Done |
 
 F003 comes before F004, because work on speed changes the code that the checks protect.
 

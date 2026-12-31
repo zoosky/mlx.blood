@@ -59,7 +59,7 @@ It has the chat interface of OpenAI, whole and streamed, for programs on this Ma
 | `--port N` | 8090 if not given |
 | `--effort NAME` | How much the model thinks when a request has no `reasoning_effort`. `none` if not given |
 
-The thinking comes in `reasoning_content`. Tools work, with `tool_choice` as `auto` or `none`. What would change the answer and is not supported, such as `n`, `response_format`, or a forced call, gets an error. Unknown fields are ignored. It takes as much memory as `mlx-blood`, and up to 0.7 GB for its places to go on from, so do not run both next to other large models.
+The thinking comes in `reasoning_content`. Tools work, with `tool_choice` as `auto` or `none`. What would change the answer and is not supported, such as `n`, `response_format`, or a forced call, gets an error. Unknown fields are ignored. The coding agent OpenCode works with it, see [F010](specs/content/features/f010-coding-agent.md) for its settings. It takes as much memory as `mlx-blood`, and up to 0.7 GB for its places to go on from, so do not run both next to other large models.
 
 ## Source
 
