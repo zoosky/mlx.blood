@@ -2,7 +2,7 @@
 title: "Faster first answers"
 uid: 01a2cb83-bbdb-7378-ae0d-2b32cb8b006f
 alias: "f011"
-state: "in_progress"
+state: "done"
 priority: "medium"
 complexity: "high"
 epic: "e001"
@@ -13,7 +13,7 @@ acceptance:
   - text: "While the title of a session is written, the first token of another request comes at most 1 s later than without the title."
     done: true
   - text: "A second session of OpenCode in the same project begins its first answer in under 1 s, with the title request."
-    done: false
+    done: true
   - text: "Two conversations that take turns both go on from their points, and neither reads its earlier messages again."
     done: true
   - text: "Changing between conversations gives the same bytes as each one alone, read in the same steps. `check` compares this."
@@ -58,7 +58,7 @@ The times are calculated from the measurements of F010, not measured. E is the o
 
 1. **Several conversations.** Each has its own caches and points. A request goes to the one that it agrees with most. If none agrees, it gets a new one, and the one that was not used for the longest time is freed when the limit is reached.
 2. **Taking turns.** After each step the server chooses who is next, see the results.
-3. **Keeping the beginning.** A point is saved where the first question begins, after the instructions and tools, if that is at least 1,024 tokens. A new conversation with the same beginning starts from a copy of it.
+3. **Keeping the beginning.** When the server has read up to the first question, and that is at least 1,024 tokens, it keeps a copy of the caches there. A new conversation with the same beginning starts from a copy of that. The server keeps up to 4 beginnings, each at most a quarter of the limit, and frees them like conversations.
 
 **Memory:** the 8 visits that keep everything need 32 KB for each token, and a point 173 MB. So a kept beginning of 4,600 tokens takes about 320 MB. A conversation of 100,000 tokens takes 3.3 GB and its points. The limit has to count bytes, and not conversations.
 
@@ -99,6 +99,23 @@ Measured on 2026-12-31. Other programs used the Mac heavily, with a load of up t
 - Answers in turn share the speed. With two, each has about half.
 - A program that does not read its answer should no longer hold up the others. That was not tried.
 
+## Results of steps 4 and 5
+
+Measured on 2026-12-31:
+
+| First step of OpenCode, about 4,600 tokens | Without the title | With the title |
+| --- | --- | --- |
+| First session | 4.8 s | 5.6 s |
+| Second session, with another question | 0.25 s | 0.83 s |
+
+These are the recorded requests again. With OpenCode itself in the sandbox, the server measured 4.9 s for the first session and 0.2 s for the second, each with the title.
+
+- **The same bytes.** A step always ends where the first question begins, whether the beginning is kept or not. So both ways take the same steps, and `check` compares them. It found a mistake in the first version, whose copies had a row too many for the convolutions.
+- **The beginning changes** with the directory, the date, and the tools. Then it is read again once.
+- **The first session** is not faster than reading allows, about 5 s.
+
+**The second session of OpenCode did not finish its task.** The sandbox refused a `<<` text of zsh, and then the model ran commands such as `true` in 37 steps, while it thought that it should use the tool `edit`, until the time was over. The method was right, but its tests were missing. The server is not the reason as far as this can show it: the same 4 requests give the same answers with temperature 0 with a kept beginning and without. With 16 seeds, 11 of 16 answers were such commands on a fresh server, and 14 and 11 after other requests. More thinking did not help, with `low` or `medium`. Whether another implementation of the model does the same was not tried. In [F010](/features/f010-coding-agent) the same task worked.
+
 ## Risks
 
 - **Mixed conversations.** A mistake here would give one program the text of another. So the check compares bytes, with two conversations that change after every step.
@@ -109,5 +126,5 @@ Measured on 2026-12-31. Other programs used the Mac heavily, with a load of up t
 1. **Done.** Several conversations in memory, with the check, and the cost of a change.
 2. **Done.** The limit for the memory.
 3. **Done.** Taking turns.
-4. Keeping the beginning.
-5. OpenCode again, in the sandbox of F010.
+4. **Done.** Keeping the beginning.
+5. **Done.** OpenCode again, in the sandbox of F010.

@@ -170,6 +170,25 @@ def share():
     check("and is read about as fast as alone", other[1] - other[0] < 1.3 * single, f"{other[1] - other[0]:.1f} s, alone {single:.1f} s")
 
 
+def begin():
+    """The instructions of an agent, which many conversations begin with."""
+    rules = "You are a careful helper. " + " ".join(f"Rule {i}: keep item {i} of the list in mind." for i in range(300))
+    other = rules.replace("careful", "patient")
+    seen, texts = [], []
+    for text, q in ((rules, "Say hi."), (rules, "What is 2 plus 3? Reply with only the number."), (other, "Say hi."), (rules, "Name a river.")):
+        t, first, said = time.time(), None, ""
+        for c in ask([{"role": "system", "content": text}, {"role": "user", "content": q}], stream=True, max_tokens=500, stream_options={"include_usage": True}):
+            if has_text(c):
+                first = first or time.time() - t
+                said += c.choices[0].delta.content or ""
+            if c.usage:
+                seen.append((round(first or 99, 2), c.usage.prompt_tokens_details.cached_tokens, c.usage.prompt_tokens))
+                texts.append(said)
+    check("a second conversation goes on after the instructions", seen[0][1] == 0 and seen[1][1] > 3000 and seen[1][0] < 1, str(seen))
+    check("other instructions are read, and the first ones stay", seen[2][1] == 0 and seen[3][1] == seen[1][1])
+    check("and the answers make sense", "5" in texts[1] and len(texts[3]) > 3, str(texts))
+
+
 def tool(name, about, **fields):
     return {"type": "function", "function": {"name": name, "description": about, "parameters": {"type": "object", "properties": {k: {"type": "string", "description": v} for k, v in fields.items()}, "required": list(fields)}}}
 
@@ -345,7 +364,7 @@ def speed():
 
 
 try:
-    for part in (answers, talk, turns, share, tools, agent, long, errors, line, speed):
+    for part in (answers, talk, turns, share, begin, tools, agent, long, errors, line, speed):
         if not PARTS or part.__name__ in PARTS:
             part()
     # After another program used the GPU, as chat in speed(), the first step takes up to 4 s, and nothing can stop a step.

@@ -79,13 +79,26 @@ pub fn Memory.own_taps(mut m: Memory) needs { Mlx } {
 }
 /// A copy to go back to, for the caller to evaluate and keep. In a FULL layer the rows before the step stay in the buffers, so it needs
 /// only their number. A sliding window loses rows, so the copy has the last 1,023.
-pub fn Memory.saved(m: Memory, full: bool) -> Memory needs { Mlx } {
-    let n = if full { 0i32 } else { std.num.min(m.used, 1023i32) }
+pub fn Memory.saved(m: Memory, full: bool) -> Memory needs { Mlx } { m.copied(if full { 0i32 } else { std.num.min(m.used, 1023i32) }, if full { m.used } else { std.num.min(m.used, 1023i32) }) }
+/// A copy that shares nothing, to go on from in another conversation.
+pub fn Memory.twin(m: Memory, full: bool) -> Memory needs { Mlx } {
+    let n = if full { m.used } else { std.num.min(m.used, 1023i32) }
+    let c = m.copied(n, n)
+    c.room = n + 1
+    // The copies have a row more than what counts.
+    c.hk = c.hk.slice([0, 0, 3, 1024])
+    c.hv = c.hv.slice([0, 0, 3, 1024])
+    c.ha = c.ha.slice([0, 0, 3, 2304])
+    c.hm = c.hm.slice([0, 0, 3, 2304])
+    c
+}
+/// With the last `n` rows of keys and values. `used` is the number to note.
+priv fn Memory.copied(m: Memory, n: i32, used: i32) -> Memory needs { Mlx } {
     let from = [m.used - n, 0, 0]
     let to = [m.used, 8, 128]
     let size = [n + 1, 8, 128]
     Memory {
-        used: if full { m.used } else { n }, room: m.room,
+        used, room: m.room,
         k: own_rows(m.k, from, to, size, BF16), v: own_rows(m.v, from, to, size, BF16),
         hk: own_rows(m.hk, [0, 0], [3, 1024], [4, 1024], BF16), hv: own_rows(m.hv, [0, 0], [3, 1024], [4, 1024], BF16),
         ha: own_rows(m.ha, [0, 0], [3, 2304], [4, 2304], BF16), hm: own_rows(m.hm, [0, 0], [3, 2304], [4, 2304], F32),

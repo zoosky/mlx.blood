@@ -41,6 +41,30 @@ priv fn Session.forget(mut c: Session, n: u64) needs { Mlx } {
     }
 }
 
+/// The beginning of many conversations, such as the instructions and tools of an agent.
+pub struct Start { pub ids: Vec<u32>, s: Stream, logits: Arr }
+
+/// A copy of the conversation as it is now.
+pub fn Session.copy_start(c: Session) -> Start needs { Mlx } fails { MlxError } {
+    let a = c.logits ?? fail MlxError { message: "a conversation without tokens has no beginning" }
+    let s = c.s.twin()?
+    Start { ids: c.ids.clone(), s, logits: a.keep() }
+}
+pub fn Start.bytes(b: Start) -> u64 { b.s.bytes() }
+pub fn Start.free(b: Start) needs { Mlx } {
+    for a in b.s.held() { a.free() }
+    b.logits.free()
+}
+/// Forgets the conversation, and goes on from a copy of the beginning.
+pub fn Session.begin(mut c: Session, b: Start) needs { Mlx } fails { MlxError } {
+    c.clear()
+    let s = b.s.twin()?
+    for a in c.s.held() { a.free() }
+    c.s = s
+    c.ids = b.ids.clone()
+    c.now(.Some(b.logits.keep()))
+}
+
 /// Forgets everything. A session needs this after an error of MLX, because its caches may be half of a step ahead.
 pub fn Session.clear(mut c: Session) needs { Mlx } {
     c.forget(0)

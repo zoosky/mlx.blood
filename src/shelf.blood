@@ -12,11 +12,18 @@ priv const EMPTY: u64 = 420_000_000
 priv const TOKEN: u64 = 32_768
 priv const POINT: u64 = 173_000_000
 
+/// Beginnings to keep, and the fewest tokens that are worth it.
+priv const STARTS: u64 = 4
+pub const START: u64 = 1024
+
+/// A beginning, and when a request last had it.
+priv struct Kept { start: Start, used: u64 }
+
 /// `limit` is in bytes.
-pub struct Shelf { pub seats: Vec<Seat>, clock: u64, most: u64, points: u64, pub limit: u64 }
+pub struct Shelf { pub seats: Vec<Seat>, starts: Vec<Kept>, clock: u64, most: u64, points: u64, pub limit: u64 }
 
 /// Holds at most `most` conversations with `points` places to go on from in each, and frees old ones to stay under `limit` bytes.
-pub fn Shelf.new(most: u64, points: u64, limit: u64) -> Shelf { Shelf { seats: [], clock: 0, most, points, limit } }
+pub fn Shelf.new(most: u64, points: u64, limit: u64) -> Shelf { Shelf { seats: [], starts: [], clock: 0, most, points, limit } }
 
 /// What there is to know of a conversation for the choice: how many tokens of the request it has, how many it holds, when it was used, and
 /// whether an answer is written there.
@@ -57,22 +64,71 @@ priv fn Shelf.offers(h: Shelf, ids: [u32], busy: [u64]) -> Vec<Offer> {
 pub fn Shelf.bytes(h: Shelf) -> u64 {
     let n: u64 = 0
     for x in h.seats { n += x.session.bytes() }
+    for x in h.starts { n += x.start.bytes() }
     n
 }
-/// Frees old conversations until `more` bytes fit under the limit too, or only busy ones are left.
+priv fn Shelf.drop_start(mut h: Shelf, i: u64) needs { Mlx } {
+    h.starts[i].start.free()
+    let _ = try h.starts.remove(i)
+}
+/// The beginning that no request had for the longest time.
+priv fn Shelf.old_start(h: Shelf) -> Option<u64> {
+    if h.starts.is_empty() { return .None }
+    let old: u64 = 0
+    for i in 1u64..h.starts.len() { if h.starts[i].used < h.starts[old].used { old = i } }
+    .Some(old)
+}
+/// The number of the longest beginning that a request has and that is longer than `least`.
+priv fn Shelf.find_start(h: Shelf, ids: [u32], least: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let long = least
+    for i in 0u64..h.starts.len() {
+        let n = h.starts[i].start.ids.len()
+        if n > long && agreeing(h.starts[i].start.ids, ids) == n {
+            best = .Some(i)
+            long = n
+        }
+    }
+    best
+}
+/// Keeps a copy of conversation `i` as it is now, for others that begin like it. It may take a quarter of the limit.
+pub fn Shelf.keep_start(mut h: Shelf, i: u64, busy: [u64]) needs { Mlx } fails { MlxError } {
+    let n = h.seats[i].session.ids.len()
+    if n < START || n * TOKEN + POINT > h.limit / 4 || h.find_start(h.seats[i].session.ids, n - 1) is .Some(_) { return }
+    let start = h.seats[i].session.copy_start()?
+    if h.starts.len() == STARTS { if h.old_start() is .Some(old) { h.drop_start(old) } }
+    h.starts.push(Kept { start, used: h.clock })
+    h.fit(busy, 0)
+}
+/// Frees what was not used for the longest time, until `more` bytes fit under the limit too, or only busy conversations are left.
 pub fn Shelf.fit(mut h: Shelf, busy: [u64], more: u64) needs { Mlx } {
     while h.bytes() + more > h.limit {
-        let i = oldest(h.offers([], busy)) ?? return
-        h.seats[i].session.clear()
+        let seat = oldest(h.offers([], busy))
+        let start = h.old_start()
+        if seat is .Some(i) {
+            if start is .Some(j) { if h.starts[j].used < h.seats[i].used {
+                h.drop_start(j)
+                continue
+            } }
+            h.seats[i].session.clear()
+        } else {
+            h.drop_start(start ?? return)
+        }
     }
 }
 
 /// Finds the conversation for the tokens of a request, and goes to the last place that agrees with them.
 /// Returns its number, which stays the same, and how many of the tokens it has read already. Answers are written in the conversations `busy`.
+/// If a kept beginning has more of them than any conversation, a new one goes on from its copy.
 /// There is none when the request has to wait for one of them, for a place or for memory. If nothing is busy, there always is one.
 pub fn Shelf.start(mut h: Shelf, ids: [u32], busy: [u64]) -> Option<(u64, u64)> needs { Mlx } fails { MlxError } {
-    let i = choose(h.offers(ids, busy), h.most) ?? return .None
-    let had = if i < h.seats.len() { h.seats[i].session.reach(ids) } else { 0 }
+    let offers = h.offers(ids, busy)
+    let reach: u64 = 0
+    for x in offers { if !x.busy { reach = std.num.max(reach, x.reach) } }
+    let start = h.find_start(ids, reach)
+    if start is .Some(_) { for k in 0u64..offers.len() { offers[k].reach = 0 } }
+    let i = choose(offers, h.most) ?? return .None
+    let had = if start is .Some(_) { 0 } else if i < h.seats.len() { h.seats[i].session.reach(ids) } else { 0 }
     let more = (ids.len() - had) * TOKEN + POINT + (if had == 0 { EMPTY } else { 0 })
     let held = if had == 0 { 0 } else { h.seats[i].session.bytes() }
     for b in busy { held += h.seats[b].session.bytes() }
@@ -81,9 +137,18 @@ pub fn Shelf.start(mut h: Shelf, ids: [u32], busy: [u64]) -> Option<(u64, u64)> 
     if had == 0 { h.seats[i].session.clear() }
     let mine = busy.to_vec()
     mine.push(i)
-    h.fit(mine, more)
     h.clock += 1
     h.seats[i].used = h.clock
+    if start is .Some(j) {
+        // Before anything is freed, because that could be this beginning.
+        h.starts[j].used = h.clock
+        h.seats[i].session.begin(h.starts[j].start)?
+        h.fit(mine, (ids.len() - h.seats[i].session.ids.len()) * TOKEN + POINT)
+        return .Some((i, h.seats[i].session.ids.len()))
+    }
+    // The beginning of a conversation that goes on is in use too.
+    if h.find_start(ids, 0) is .Some(j) { h.starts[j].used = h.clock }
+    h.fit(mine, more)
     let n = h.seats[i].session.start(ids)?
     .Some((i, n))
 }
@@ -91,6 +156,7 @@ pub fn Shelf.start(mut h: Shelf, ids: [u32], busy: [u64]) -> Option<(u64, u64)> 
 /// Forgets the conversation `at` after an error, and all that are not busy, because the memory may be full.
 pub fn Shelf.fail_at(mut h: Shelf, at: Option<u64>, busy: [u64]) needs { Mlx } {
     for i in 0u64..h.seats.len() { if at == .Some(i) || !has(busy, i) { h.seats[i].session.clear() } }
+    while h.starts.len() > 0 { h.drop_start(0) }
 }
-/// Forgets all conversations.
-pub fn Shelf.clear(mut h: Shelf) needs { Mlx } { for i in 0u64..h.seats.len() { h.seats[i].session.clear() } }
+/// Forgets everything.
+pub fn Shelf.clear(mut h: Shelf) needs { Mlx } { h.fail_at(.None, []) }

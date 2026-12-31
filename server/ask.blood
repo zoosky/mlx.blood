@@ -9,6 +9,8 @@ pub fn bad(message: str) -> Refused { Refused { status: 400, message: message.cl
 
 pub struct Ask {
     pub prompt: Vec<u32>
+    /// The tokens before the first question, which are the instructions and the tools.
+    pub head: u64
     /// The most tokens of the answer.
     pub limit: u64
     pub temp: f32
@@ -116,5 +118,9 @@ pub fn ask_of(tok: mlx.Tokenizer, body: [u8], effort: str) -> Ask fails { Refuse
     } catch { mlx.MlxError { message } => fail bad(message) }
     if prompt.len() >= mlx.ROOM { fail Refused { status: 400, message: "the messages have ${prompt.len()} tokens, and with the answer more than ${mlx.ROOM} are not supported", code: "context_length_exceeded" } }
     let room = mlx.ROOM - prompt.len()
-    Ask { prompt, limit: if limit == 0 { room } else { std.num.min(limit, room) }, temp, top_p, seed, stops, stream, usage, tools, many }
+    let user = tok.mark("<|message_user|>") catch { mlx.MlxError { message } => fail Refused { status: 500, message } }
+    let head: u64 = 0
+    while head < prompt.len() && prompt[head] != user { head += 1 }
+    if head == prompt.len() { head = 0 }
+    Ask { prompt, head, limit: if limit == 0 { room } else { std.num.min(limit, room) }, temp, top_p, seed, stops, stream, usage, tools, many }
 }

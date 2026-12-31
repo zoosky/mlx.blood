@@ -347,6 +347,15 @@ pub fn Point.bytes(p: Point) -> u64 {
     n
 }
 
+/// A copy that shares nothing with the stream. Both can go on.
+pub fn Stream.twin(s: Stream) -> Stream needs { Mlx } fails { MlxError } {
+    let mark = mlx_mark()
+    let t = Stream { pos: s.pos, plain: s.plain, mem: [s.mem[v].twin(visit_layer(v) % 6 == 5) for v in 0u64..VISITS], tracing: false, trace: [] }
+    t.settle([])?
+    mlx_release(mark)
+    t
+}
+
 /// Saves where the stream is. `Point.free` gives the memory back.
 pub fn Stream.save(s: Stream) -> Point needs { Mlx } fails { MlxError } {
     let mark = mlx_mark()

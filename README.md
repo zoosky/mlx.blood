@@ -52,7 +52,7 @@ curl http://127.0.0.1:8090/v1/chat/completions -H 'Content-Type: application/jso
   -d '{"messages": [{"role": "user", "content": "Name three rivers in India."}]}'
 ```
 
-It has the chat interface of OpenAI, whole and streamed, for programs on this Mac only. A program needs the address with `/v1` and any key. Up to 4 answers are written in turn, and more requests wait. When a program sends a conversation again with one more question, only the new part is read.
+It has the chat interface of OpenAI, whole and streamed, for programs on this Mac only. A program needs the address with `/v1` and any key. Up to 4 answers are written in turn, and more requests wait. When a program sends a conversation again with one more question, only the new part is read. The same is true for instructions and tools of at least 1,024 tokens that several conversations begin with.
 
 | Option | Meaning |
 | --- | --- |

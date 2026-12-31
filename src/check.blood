@@ -222,6 +222,41 @@ priv fn check_talks(m: Model, ids: [u32]) needs { Mlx, std.sys.Fs, std.sys.Stdio
     if third != 1 || kept != 0 || had != at[0] { fail MlxError { message: "a third conversation took the wrong place" } }
     h.clear()
     if mlx_active() > before + 50_000_000 { fail MlxError { message: "the conversations left ${(mlx_active() - before) / 1_000_000} MB" } }
+    // A conversation that goes on from a kept beginning gives the numbers of the one that it was copied from, and neither changes the other.
+    let b = Shelf.new(4, 2, 100_000_000_000)
+    let parts: [u64; 8] = [512, 512, 76, 300, 1, 1, 200, 1]
+    let whole = Session.new(0)
+    let want = read_on(m, mut whole, ids, parts)?
+    whole.clear()
+    let (one, _) = b.start(ids, [])? ?? (9u64, 9u64)
+    let _ = read_on(m, mut b.seats[one].session, ids, parts[0..3])?
+    b.keep_start(one, [one])?
+    let head = b.seats[one].session.ids.len()
+    let (two, from_start) = b.start(ids, [one])? ?? (9u64, 9u64)
+    if two == one || from_start != head { fail MlxError { message: "a second conversation did not go on from the beginning, but had $from_start tokens" } }
+    for s in 3u64..parts.len() {
+        for k in [two, one] {
+            if read_on(m, mut b.seats[k].session, ids, [parts[s]])?[0] != want[s] { fail MlxError { message: "step $s after a kept beginning gives other numbers" } }
+        }
+    }
+    // Again, after both conversations went on.
+    let other = ids[0..head].to_vec()
+    other.push(if ids[head] == 5 { 6 } else { 5 })
+    let (three, again) = b.start(other, [one, two])? ?? (9u64, 9u64)
+    if again != head || three == one || three == two { fail MlxError { message: "a third conversation had $again tokens of the beginning" } }
+    if read_on(m, mut b.seats[three].session, ids, parts[3..8])? != want[3..8].to_vec() { fail MlxError { message: "the kept beginning has changed" } }
+    let count = b.bytes()
+    let has_now = mlx_active() - std.num.min(before, mlx_active())
+    if count > has_now + 30_000_000 || has_now > count + 30_000_000 { fail MlxError { message: "with a beginning the count is ${count / 1_000_000} MB, and MLX has ${has_now / 1_000_000}" } }
+    // Without room, the old conversations go first, and the beginning that was used last stays.
+    b.limit = b.seats[three].session.bytes() + 300_000_000
+    b.fit([three], 0)
+    if b.starts.len() != 1 || b.seats[one].session.ids.len() + b.seats[two].session.ids.len() != 0 { fail MlxError { message: "the beginning was freed before the older conversations" } }
+    b.limit = 1
+    b.fit([three], 0)
+    if b.starts.len() != 0 || b.seats[three].session.ids.is_empty() { fail MlxError { message: "a full memory freed the wrong things" } }
+    b.clear()
+    say("ok     beginnings: a conversation that goes on from a kept one gives the same numbers")?
     // New conversations one after another stay under the limit, and the count of the bytes is right.
     let small = Shelf.new(99, 2, 1_500_000_000)
     let most: u64 = 0

@@ -170,7 +170,14 @@ priv fn Engine.compute(mut en: Engine, i: u64) needs { mlx.Mlx, std.sys.Fs, std.
         let all = en.jobs[i].ask.prompt.len()
         let at = en.shelf.seats[k].session.ids.len()
         let end = std.num.min(at + mlx.CHUNK, all)
+        // A step ends where the first question begins, whether the beginning is kept already or not. So both ways give the same numbers.
+        let head = en.jobs[i].ask.head
+        if head >= mlx.START && at < head && end > head { end = head }
         if at < end { en.shelf.seats[k].session.read(en.model, en.jobs[i].ask.prompt[at..end])? }
+        if end == head && at < end && head >= mlx.START {
+            let busy = en.busy()
+            en.shelf.keep_start(k, busy)?
+        }
         if end < all { return }
         en.shelf.seats[k].session.save()?
         let busy = en.busy()

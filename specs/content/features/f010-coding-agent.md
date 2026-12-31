@@ -94,6 +94,6 @@ Start `mlx-blood-server`, and put this in `~/.config/opencode/opencode.json`:
 
 ## Limits
 
-- Two small tasks say little about large projects, or about long sessions.
+- Two small tasks say little about large projects, or about long sessions. When the second one ran again for [F011](/features/f011-faster-first-answers), the model got stuck and did not finish it.
 - The interactive interface of OpenCode was not tried, only `opencode run`.
 - The title of a session holds up the first answer, because OpenCode asks for it first and the server ends one answer before it begins the next.
