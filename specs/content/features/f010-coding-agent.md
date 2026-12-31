@@ -21,7 +21,7 @@ acceptance:
   - text: "The agent cannot write outside its project, read personal files, or reach the network beyond the server. This is tested before the model gets a shell."
     done: true
 file_refs: []
-related: ["e001", "f009"]
+related: ["e001", "f009", "f011"]
 ---
 
 ## Why
@@ -62,7 +62,7 @@ Measured on 2026-12-31, with `--auto`, so nobody approved the single steps. `web
 
 - **Tokens:** the first request had about 4,600 tokens with 9 tools, and the last ones about 7,000 to 7,600.
 - **Later steps** went on from a point each time, with the first token after 0.09 to 0.49 s, at 30 to 41 tokens per second.
-- **The first step** waited 6.3 and 9.2 s: about 5 s to read, and the title of the session before it.
+- **The first step** waited 6.3 and 9.2 s: about 4 s to read, and before it the title of the session, 2.3 and 5.1 s. [F011](/features/f011-faster-first-answers) is about that.
 - **No request was refused,** and the fields were the same as before.
 - **The sandbox was in the way** a few times. The model wanted to write in `/tmp`, and zsh keeps the text of `<<` there too. Both were refused, and the model found another way.
 
