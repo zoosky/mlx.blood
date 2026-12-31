@@ -257,7 +257,8 @@ pub fn Model.step(m: Model, mut s: Stream, ids: [u32], all: bool) -> Arr needs {
         s.note(v, "k", xin[1])
         s.note(v, "v", xin[2])
         let mem = s.mem[v]
-        let wo = attention(l.attn, xin, mut mem, s.pos, t).project(l.attn.wo)
+        let heads = attention(l.attn, xin, mut mem, s.pos, t)
+        let wo = if t <= FEW { few_product(heads, l.attn.wo, 1, t, 3072, D, true) } else { heads.project(l.attn.wo) }
         let ca = convolve(wo, mem.ha, l.attn.taps, t)
         mem.ha = ca.1
         let aout = ca.0

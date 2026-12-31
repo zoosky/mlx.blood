@@ -175,3 +175,23 @@ test "the difference to the reference" {
     assert apart_at(q, [-9.0f32, -9.0f32]) == 0.1f64
     assert apart_at(q, [std.f32.from_bits(0x7FC00000), p[1]]) == 0.1f64
 }
+
+test "the products of a few rows" (seed: u64) {
+    provide { Mlx } {
+        mlx_open()?
+        // The kinds that the model has: [matrices, columns of x, columns of the product].
+        for kind in [[1i32, 2304, 128], [3i32, 4608, 64], [3i32, 64, 4608], [1i32, 16, 1024], [1i32, 3072, 2304]] {
+            let s = kind[0]
+            let k = kind[1]
+            let n = kind[2]
+            let x = Arr.of_f32(small(seed, (s * FEW * k).to_u64()), [s, FEW, k])
+            let w = Arr.of_f32(small(seed + 1, (s * k * n).to_u64()), [s, k, n])
+            let want = x.matmul(w)
+            for t in 1i32..FEW + 1 {
+                let few = if s == 1 { x.slice([0, 0, 0, s, t, k]).reshape([t, k]) } else { x.slice([0, 0, 0, s, t, k]) }
+                same("$t rows of $k", few_product(few, w, s, t, k, n, false).reshape([s, t, n]), want.slice([0, 0, 0, s, t, n]).floats((s * t * n).to_u64())?)?
+                same("$t rounded rows of $k", few_product(few, w, s, t, k, n, true).to(F32).reshape([s, t, n]), want.slice([0, 0, 0, s, t, n]).to(BF16).to(F32).floats((s * t * n).to_u64())?)?
+            }
+        }
+    }
+}

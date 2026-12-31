@@ -109,7 +109,7 @@ pub fn Order.product(o: Order, e: Expert, fp8: bool, x: Arr, each: bool) -> Arr 
 }
 
 pub fn experts(l: Experts, x: Arr, t: i32, plain: bool) -> Arr needs { Mlx } {
-    let chosen = route(x.matmul(l.router), l.shift, t)
+    let chosen = route(if t <= FEW { few_product(x, l.router, 1, t, 2304, 128, false) } else { x.matmul(l.router) }, l.shift, t)
     let id = chosen.slice([0, 0, t, 8]).to(U32)
     // The scale of a row, which its codes leave out. 1536 undoes the division in SIZE.
     let top = if plain { num(1536.0f32).broadcast([t]) } else { largest(x, t, 2304) }

@@ -191,6 +191,51 @@ pub fn kernel_half(name: str, header: str, source: str, inputs: [Arr], shape: [i
     Arr { h: Mlx.mp_kernel(std.bytes.of_str(name), std.bytes.of_str(header), std.bytes.of_str(source), raw, shape, grid, true) }
 }
 
+/// The most tokens of a step whose results do not depend on the number of its tokens.
+pub const FEW: i32 = 8
+
+/// x * W for S matrices and T rows each. MLX has other functions for one row than for several, and their sums differ in the last bits. Here
+/// every row is added up in the same order for any T. One SIMD group reads 4 columns of W once for all rows, which was the fastest of 1, 2, 4,
+/// and 8 for 8 rows.
+priv const FEW_PRODUCT: str = r#"
+    uint first = thread_position_in_grid.y % (N / C) * C, s = thread_position_in_grid.y / (N / C), lane = thread_position_in_grid.x;
+    const device auto *w = in1 + (size_t(s) * N + first) * K + lane;
+    const device auto *x = in0 + size_t(s) * T * K + lane;
+    float sum[C][T];
+    for (uint c = 0; c < C; c++) for (uint r = 0; r < T; r++) sum[c][r] = 0;
+    for (uint k = 0; k < K; k += 32) {
+        float a[C], b[T];
+        for (uint c = 0; c < C; c++) a[c] = w[c * K + k];
+        for (uint r = 0; r < T; r++) b[r] = x[r * K + k];
+        for (uint c = 0; c < C; c++) for (uint r = 0; r < T; r++) sum[c][r] = fma(a[c], b[r], sum[c][r]);
+    }
+    for (uint c = 0; c < C; c++) for (uint r = 0; r < T; r++) {
+        float all = simd_sum(sum[c][r]);
+        if (lane == 0) out[(size_t(s) * T + r) * N + first + c] = metal::remove_reference_t<decltype(out[0])>(all);
+    }
+"#
+/// The same for a short K, with a thread for each number.
+priv const FEW_SHORT: str = r#"
+    uint col = thread_position_in_grid.x, r = thread_position_in_grid.y % T, s = thread_position_in_grid.y / T;
+    const device auto *w = in1 + (size_t(s) * N + col) * K;
+    const device auto *x = in0 + (size_t(s) * T + r) * K;
+    float sum = 0;
+    for (uint k = 0; k < K; k++) sum = fma(float(w[k]), float(x[k]), sum);
+    out[(size_t(s) * T + r) * N + col] = metal::remove_reference_t<decltype(out[0])>(sum);
+"#
+/// The product of x [s, t, k] and W [s, k, n], for steps of up to FEW tokens. A k from 128 on is a multiple of 32, and its n one of 4. A `half`
+/// product is rounded and stored as bfloat16.
+pub fn few_product(x: Arr, w: Arr, s: i32, t: i32, k: i32, n: i32, half: bool) -> Arr needs { Mlx } {
+    let head = "constant constexpr uint T = $t, K = $k, N = $n, C = 4;\n"
+    let by_rows = if s == 1 { w.reshape([k, n]).permute([1, 0]) } else { w.permute([0, 2, 1]) }
+    let long = k >= 128
+    let name = "few_${t}_${k}_${n}_$half"
+    let source = if long { FEW_PRODUCT } else { FEW_SHORT }
+    let grid: [i32; 3] = if long { [32, s * n / 4, 32] } else { [n, s * t, 64] }
+    let shape: Vec<i32> = if s == 1 { [t, n] } else { [s, t, n] }
+    if half { kernel_half(name, head, source, [x, by_rows], shape, grid) } else { kernel(name, head, source, [x, by_rows], shape, grid) }
+}
+
 pub fn eval(v: [Arr]) needs { Mlx } fails { MlxError } {
     let raw: Vec<u64> = [a.h for a in v]
     check(Mlx.mp_eval(raw))?

@@ -221,11 +221,14 @@ def tools():
     m = ask(q, tools=[weather], tool_choice="none").choices[0]
     check("no call with tool_choice none", not m.message.tool_calls and m.message.content, repr(m.message.content[:80]))
     text = 'def f(s):\n\treturn "é🙂\\n" + s  # <|end_message|>\n'
-    m = ask("Write exactly this text to the file a.py:\n" + text, tools=[tool("write_file", "Writes a text file.", path="The path", text="The whole text")]).choices[0].message
-    got = json.loads(m.tool_calls[0].function.arguments) if m.tool_calls else {}
-    check("quotes, lines, and signs in the arguments", got.get("path") == "a.py" and got.get("text", "").strip() == text.strip(), repr(got))
-    m = ask("Write a file a.txt with a story of 500 words.", tools=[tool("write_file", "Writes a text file.", path="The path", text="The whole text")], max_tokens=300).choices[0]
-    # The part that was written is text, so that nothing is lost.
+    # Now and then the model only says that it wrote the file. So it has 6 tries, and every call that it makes must be right.
+    calls = []
+    for seed in range(6):
+        m = ask("Write exactly this text to the file a.py:\n" + text, tools=[tool("write_file", "Writes a text file.", path="The path", text="The whole text")], temperature=1, seed=seed).choices[0].message
+        calls += [json.loads(c.function.arguments) for c in m.tool_calls or []]
+    check("quotes, lines, and signs in the arguments", len(calls) >= 2 and all(c.get("path") == "a.py" and c.get("text", "").strip() == text.strip() for c in calls), f"{len(calls)} calls, such as {calls[:1]}")
+    m = ask("Write a file a.txt with a story of 500 words.", tools=[tool("write_file", "Writes a text file.", path="The path", text="The whole text")], max_tokens=600).choices[0]
+    # The thinking takes 200 to 400 tokens, and the story more than 600. The part that was written is text, so that nothing is lost.
     check("a call that is cut off is text", m.finish_reason == "length" and not m.message.tool_calls and "write_file" in (m.message.content or ""), repr((m.message.content or "")[:60]))
 
 

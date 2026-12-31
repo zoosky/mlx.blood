@@ -219,14 +219,14 @@ priv const GATE: str = r#"
 
 /// Attention for a step of few tokens, in blocks of 32 keys. One SIMD group has a block for the 3 queries that share a key head. in0 has the
 /// queries, in1 and in2 the buffers of keys and values, and in3 the biases of the 1,024 distances. in4 has the first row of the buffers
-/// that counts, the number of keys from there to the step, the tokens, and the blocks. A block gives each query the weighted sum of its
+/// that counts, the number of keys from there to the step, the tokens, the blocks, and how many places the first block has before that row. A block gives each query the weighted sum of its
 /// values, the largest score, and the sum of the weights, which are relative to that score.
 priv const ATTEND: str = r#"
     typedef vec<decltype(in1[0] + in1[0]), 4> four;
-    int lane = thread_position_in_grid.x, y = thread_position_in_grid.y, rows = in4[2], blocks = in4[3];
+    int lane = thread_position_in_grid.x, y = thread_position_in_grid.y, rows = in4[2], blocks = in4[3], shift = in4[4];
     int block = y % blocks, h = y / blocks / rows, row = y / blocks % rows, me = int(in4[1]) + row, first = FULL ? 0 : max(me - 1023, 0);
     size_t base = (size_t(in4[0]) * 8 + h) * 128, ask = size_t(h * 3 * rows + row * 3);
-    int j = block * 32 + lane;
+    int start = block * 32 - shift, j = start + lane;
     threadgroup float3 w[32];
     float3 s = float3(-INFINITY);
     if (j >= first && j <= me) {
@@ -248,8 +248,8 @@ priv const ATTEND: str = r#"
     sum = simd_sum(sum);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float4 a = 0, b = 0, c = 0;
-    for (int i = max(first - block * 32, 0); i < min(me + 1 - block * 32, 32); i++) {
-        float4 x = float4(*(const device four *)(in2 + base + size_t(block * 32 + i) * 1024 + lane * 4));
+    for (int i = max(first - start, 0); i < min(me + 1 - start, 32); i++) {
+        float4 x = float4(*(const device four *)(in2 + base + size_t(start + i) * 1024 + lane * 4));
         a = fma(x, w[i].x, a);
         b = fma(x, w[i].y, b);
         c = fma(x, w[i].z, c);
@@ -283,8 +283,6 @@ priv const MERGE: str = r#"
     x *= 1.0f / (1.0f + metal::precise::exp(rounded(own[6528 + head]) - top - metal::precise::log(sum))) / sum;
     for (int d = 0; d < 4; d++) out[size_t(row) * 3072 + col + d] = rounded(x[d] * (1.0f / (1.0f + metal::precise::exp(-rounded(own[3456 + col + d])))));
 "#
-/// The most tokens of a step for ATTEND. More of them share the reads of the keys better in one large product.
-priv const FEW: i32 = 8
 
 /// The sum over a position and the 3 before it plus the input itself, times 5^-0.5. `old` has the 3 rows before the step, and `taps` is
 /// [2304, 4], the oldest first. Returns the result and the rows for the next step.
@@ -306,19 +304,24 @@ pub fn reach(full: bool, all: Arr, scale: Arr, at: Arr, t: i32) -> Arr needs { M
 
 /// Keys or values [T, 8, 128] from the inputs `x`, and the rows for the next step.
 priv fn Attn.keys(a: Attn, value: bool, x: Arr, old: Arr, t: i32) -> (Arr, Arr) needs { Mlx } {
-    let all = concat([old, x.project(if value { a.v } else { a.k })], 0)
+    let w = if value { a.v } else { a.k }
+    let all = concat([old, if t <= FEW { few_product(x, w, 1, t, 2304, 1024, true) } else { x.project(w) }], 0)
     let inputs: Vec<Arr> = [all, if value { a.v_taps } else { a.k_taps }]
-    if a.full { inputs.push(x.matmul(if value { a.v_dyn } else { a.k_dyn })) }
+    if a.full {
+        let d = if value { a.v_dyn } else { a.k_dyn }
+        inputs.push(if t <= FEW { few_product(x, d, 1, t, 2304, 32, false) } else { x.matmul(d) })
+    }
     let head = "${full_as(a.full)}#define VALUE ${if value { 1u64 } else { 0u64 }}\n"
     (kernel_half("keys_${a.full}_$value", head, KEYS, inputs, [t, 8, 128], [32, 8 * t, 32]), all.slice([t, 0, t + 3, 1024]))
 }
 
 /// The output of the heads [T, 3072] for the inputs of q, k, and v.
 pub fn attention(a: Attn, xin: [Arr], mut m: Memory, pos: u64, t: i32) -> Arr needs { Mlx } {
-    let all = xin[0].project(a.own)
+    let all = if t <= FEW { few_product(xin[0], a.own, 1, t, 2304, 6552, true) } else { xin[0].project(a.own) }
     let at = Arr.of_u32([pos.to_u32()], [1])
     let q = queries(a.full, all, a.q_scale, at, t)
-    let bias = reach(a.full, all, a.r_scale, at, t).matmul(a.rel)
+    let rel = reach(a.full, all, a.r_scale, at, t)
+    let bias = if t <= FEW { few_product(rel, a.rel, 1, 24 * t, 16, 1024, false) } else { rel.matmul(a.rel) }
     let k = a.keys(false, xin[1], m.hk, t)
     let v = a.keys(true, xin[2], m.hv, t)
     m.hk = k.1
@@ -328,8 +331,10 @@ pub fn attention(a: Attn, xin: [Arr], mut m: Memory, pos: u64, t: i32) -> Arr ne
     let n = past + t
     let from = m.used - n
     if t <= FEW {
-        let blocks = (n + 31) / 32
-        let place = Arr.of_u32([from.to_u32(), past.to_u32(), t.to_u32(), blocks.to_u32()], [4])
+        // The blocks begin at multiples of 32 of the position, so that a token has the same blocks in every step.
+        let shift = (pos.to_i32() - past) % 32
+        let blocks = (n + shift + 31) / 32
+        let place = Arr.of_u32([from.to_u32(), past.to_u32(), t.to_u32(), blocks.to_u32(), shift.to_u32()], [5])
         let parts = kernel("attend_${a.full}", full_as(a.full), ATTEND, [q, m.k, m.v, bias, place], [8 * t * blocks, 390], [32, 8 * t * blocks, 32])
         return kernel("merge", "", MERGE, [parts, all, place], [t, 3072], [32, 24 * t, 32])
     }

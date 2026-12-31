@@ -185,7 +185,7 @@ uint64_t mp_gather_qmm(uint64_t x, uint64_t w, uint64_t scales, uint64_t index, 
 // The text can call rounded(x), which rounds to a bfloat16 unless mp_precise has turned that off.
 uint64_t mp_kernel(const uint8_t *name, size_t name_len, const uint8_t *header, size_t header_len, const uint8_t *source, size_t source_len,
                    const uint64_t *in, size_t n, const int32_t *shape, size_t dims, const int32_t *grid, size_t grid_dims, bool half) {
-    static struct { char name[32]; bool precise; mlx_fast_metal_kernel kernel; } made[64];
+    static struct { char name[32]; bool precise; mlx_fast_metal_kernel kernel; } made[256];
     static size_t count;
     char key[32];
     if (grid_dims != 3 || n > 8 || name_len >= sizeof key) BAD("mp_kernel: bad arguments");

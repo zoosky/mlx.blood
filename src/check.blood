@@ -177,6 +177,33 @@ priv fn check_points(m: Model, ids: [u32]) needs { Mlx, std.sys.Fs, std.sys.Stdi
     say("ok     points: going on from ${marks[0]} and ${marks[1]} tokens gives the same numbers again")?
 }
 
+/// Every token must have the same logits in steps of 1 to FEW tokens, to the last bit, because drafting relies on it. The tokens go past the
+/// window of 1,023, and past the end of the first buffers.
+priv fn check_steps(m: Model, ids: [u32]) needs { Mlx, std.sys.Fs, std.sys.Stdio } fails { MlxError } {
+    let sizes: Vec<Vec<u64>> = [[1 for _i in 0u64..72], [2, 3, 4, 5, 6, 7, 8, 1, 8, 7, 6, 5, 4, 3, 2, 1], [8 for _i in 0u64..9]]
+    for lead in [[512u64, 488], [1000u64, 512]] {
+        let known: Vec<u8> = []
+        for k in 0u64..sizes.len() {
+            let s = Stream.new()
+            for i in 0u64..2 {
+                let from = if i == 0 { 0 } else { lead[0] }
+                advance(m, mut s, [ids[(from + j) % ids.len()] for j in 0u64..lead[i]], false, "")?.free()
+            }
+            let got: Vec<u8> = []
+            let at = s.pos
+            for n in sizes[k] {
+                let a = advance(m, mut s, [ids[(at + j) % ids.len()] for j in 0u64..n], true, "")?
+                got.append_cloned(a.bytes(n * 200058, 4)?)
+                a.free()
+                at += n
+            }
+            for a in s.held() { a.free() }
+            if k == 0 { known = got } else if got != known { fail MlxError { message: "after ${lead[0] + lead[1]} tokens, longer steps give other numbers than single tokens" } }
+        }
+    }
+    say("ok     steps: 1 to $FEW tokens at a time give the same numbers")?
+}
+
 /// Two conversations that change after every step must give the bytes that each gives alone, and requests must find their own.
 priv fn check_talks(m: Model, ids: [u32]) needs { Mlx, std.sys.Fs, std.sys.Stdio } fails { MlxError } {
     let before = mlx_active()
@@ -300,6 +327,7 @@ pub fn check_model(dir: str, from: str) needs { Mlx, std.sys.Fs, std.sys.Stdio }
     bad += report("long text, plain", end, 0, LONG_PLAIN)?
     bad += report("its end, token by token", end, long[0].split - long[0].first, LONG_END)?
     bad += report("long text", run(m, long, false, false)?, 0, LONG)?
+    check_steps(m, long[0].ids)?
     check_points(m, long[0].ids)?
     check_talks(m, long[0].ids)?
     say("peak ${mlx_peak() / 1_000_000} MB")?

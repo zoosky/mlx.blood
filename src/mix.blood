@@ -145,7 +145,8 @@ pub fn blend(dest: [Arr], bank: [Arr], c: Control, weights: [Arr], t: i32) -> Ar
     inputs.push(c.query)
     let open = "const device float *from[S] = {${names(0, n)}}, *bank[2] = {${names(n, 2)}}, *query = in${n + 2};"
     let messages = kernel("message$n", head, "$open$MESSAGE", inputs, [s, t, 6912], [288, s * t, 288])
-    let gates = messages.slice([0, 0, 0, s, t, 4608]).project(c.down).to(F32).matmul(c.up)
+    let gated = messages.slice([0, 0, 0, s, t, 4608])
+    let gates = if t <= FEW { few_product(few_product(gated, c.down, s, t, 4608, 64, true), c.up, s, t, 64, 4608, false) } else { gated.project(c.down).to(F32).matmul(c.up) }
     let parts: Vec<Arr> = [d for d in dest]
     for w in weights { parts.push(w) }
     parts.push(messages)
