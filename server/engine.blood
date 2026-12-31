@@ -4,7 +4,9 @@ namespace mlx_server
 
 /// The most requests at once, with the one that is answered.
 pub const LINE: u64 = 64
-/// Saved points of the conversation in the caches.
+/// Conversations in memory, for example that of a coding agent and its question for a title.
+priv const TALKS: u64 = 2
+/// Saved points of each conversation.
 priv const POINTS: u64 = 4
 /// The most bytes for one write. The queue of a connection has 256 KB.
 priv const WRITE: u64 = 32_768
@@ -32,7 +34,9 @@ priv struct Job {
 pub struct Engine {
     tok: mlx.Tokenizer
     model: mlx.Model
-    session: mlx.Session
+    shelf: mlx.Shelf
+    /// The number of the conversation that the first request goes on with.
+    seat: u64
     jobs: Vec<Job>
     /// How much the model thinks when a request does not say it.
     pub effort: str
@@ -41,7 +45,7 @@ pub struct Engine {
 }
 
 pub fn Engine.new(move tok: mlx.Tokenizer, move model: mlx.Model, effort: str, boot: str) -> Engine needs { mlx.Mlx } {
-    Engine { tok: move tok, model: move model, session: mlx.Session.new(POINTS), jobs: [], effort: effort.clone(), boot: boot.clone() }
+    Engine { tok: move tok, model: move model, shelf: mlx.Shelf.new(TALKS, POINTS), seat: 0, jobs: [], effort: effort.clone(), boot: boot.clone() }
 }
 pub fn Engine.waiting(en: Engine) -> u64 { en.jobs.len() }
 
@@ -96,8 +100,8 @@ priv fn Engine.step(mut en: Engine) needs { mlx.Mlx, std.sys.Fs, std.sys.Stdio }
     try { en.compute()? } catch {
         mlx.MlxError { message } => {
             std.sys.Stdio.eprintln("${en.jobs[0].reply.id}: $message")
-            // The caches may be half of a step ahead.
-            en.session.clear()
+            // The caches may be half of a step ahead. The other conversations go too, because the memory may be full.
+            en.shelf.clear()
             en.jobs[0].done = true
             if en.jobs[0].ask.stream { en.jobs[0].reply.out.push_str("data: ${error_json(500, message, "")}\n\n") } else { en.jobs[0].broken = true }
         }
@@ -107,20 +111,22 @@ priv fn Engine.step(mut en: Engine) needs { mlx.Mlx, std.sys.Fs, std.sys.Stdio }
 /// Reads a part of the prompt, or the last token. When everything is read, makes the next token.
 priv fn Engine.compute(mut en: Engine) needs { mlx.Mlx, std.sys.Fs, std.sys.Stdio } fails { mlx.MlxError } {
     if en.jobs[0].last is .Some(id) {
-        en.session.read(en.model, [id])?
+        en.shelf.seats[en.seat].session.read(en.model, [id])?
     } else {
         let all = en.jobs[0].ask.prompt.len()
         if !en.jobs[0].begun {
             en.jobs[0].begun = true
-            en.jobs[0].reply.cached = en.session.start(en.jobs[0].ask.prompt)?
+            let (seat, cached) = en.shelf.start(en.jobs[0].ask.prompt)?
+            en.seat = seat
+            en.jobs[0].reply.cached = cached
         }
-        let at = en.session.ids.len()
+        let at = en.shelf.seats[en.seat].session.ids.len()
         let end = std.num.min(at + mlx.CHUNK, all)
-        if at < end { en.session.read(en.model, en.jobs[0].ask.prompt[at..end])? }
+        if at < end { en.shelf.seats[en.seat].session.read(en.model, en.jobs[0].ask.prompt[at..end])? }
         if end < all { return }
-        en.session.save()?
+        en.shelf.seats[en.seat].session.save()?
     }
-    let id = en.jobs[0].by.next(en.session.logits ?? fail mlx.MlxError { message: "there are no logits" })?
+    let id = en.jobs[0].by.next(en.shelf.seats[en.seat].session.logits ?? fail mlx.MlxError { message: "there are no logits" })?
     if en.jobs[0].reply.made == 0 { en.jobs[0].first = std.perf.now_ns() }
     en.accept(id)
 }

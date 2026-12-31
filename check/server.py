@@ -110,6 +110,20 @@ def talk():
     check("each question goes on from the one before", cached[1][0] >= cached[0][1] and cached[2][0] >= cached[1][1], str(cached))
 
 
+def turns():
+    """Two conversations that take turns. Each must go on from its own point, and know only its own name."""
+    talks = [[{"role": "user", "content": f"My name is {n}. Reply with OK."}] for n in ("Rosa", "Emil")]
+    reach, names = [], []
+    for more in ("Reply with OK again.", "What is my name? Reply with only the name.", None):
+        for t in talks:
+            r = ask(t)
+            reach.append((r.usage.prompt_tokens_details.cached_tokens, r.usage.prompt_tokens))
+            names.append(r.choices[0].message.content)
+            t += [{"role": "assistant", "content": names[-1]}] + ([{"role": "user", "content": more}] if more else [])
+    check("two conversations go on from their own points", all(reach[i][0] >= reach[i - 2][1] for i in range(2, 6)), str(reach))
+    check("each knows its own name", "Rosa" in names[4] and "Emil" not in names[4] and "Emil" in names[5] and "Rosa" not in names[5], str(names[4:]))
+
+
 def tool(name, about, **fields):
     return {"type": "function", "function": {"name": name, "description": about, "parameters": {"type": "object", "properties": {k: {"type": "string", "description": v} for k, v in fields.items()}, "required": list(fields)}}}
 
@@ -285,7 +299,7 @@ def speed():
 
 
 try:
-    for part in (answers, talk, tools, agent, long, errors, line, speed):
+    for part in (answers, talk, turns, tools, agent, long, errors, line, speed):
         if not PARTS or part.__name__ in PARTS:
             part()
     # After another program used the GPU, as chat in speed(), the first step takes up to 4 s, and nothing can stop a step.

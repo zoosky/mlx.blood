@@ -50,6 +50,15 @@ pub fn Session.clear(mut c: Session) needs { Mlx } {
     c.ids = []
 }
 
+/// How many of the tokens `ids` need not be read again when a request goes on from here.
+pub fn Session.reach(c: Session, ids: [u32]) -> u64 {
+    let same = agreeing(c.ids, ids)
+    if same == c.ids.len() { return same }
+    let best: u64 = 0
+    for p in c.places { if p.point.pos <= same { best = p.point.pos } }
+    best
+}
+
 /// Goes to the last place that agrees with `ids`, and returns how many of them are read already. The caller gives the rest to `read`.
 /// If it is all of them, `logits` has what follows.
 pub fn Session.start(mut c: Session, ids: [u32]) -> u64 needs { Mlx } fails { MlxError } {

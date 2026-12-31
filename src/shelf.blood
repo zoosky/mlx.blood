@@ -1,0 +1,48 @@
+/// Several conversations in memory, each with its own caches, so that a request does not end the conversation of another program.
+namespace mlx
+
+priv struct Seat {
+    pub session: Session
+    /// Of the clock, when a request last came here.
+    used: u64
+}
+
+pub struct Shelf { pub seats: Vec<Seat>, clock: u64, most: u64, points: u64 }
+
+/// Holds at most `most` conversations, with `points` places to go on from in each.
+pub fn Shelf.new(most: u64, points: u64) -> Shelf { Shelf { seats: [], clock: 0, most, points } }
+
+/// What there is to know of a conversation for the choice: how many tokens of the request it has, how many it holds, and when it was used.
+@derive(Copy)
+pub struct Offer { pub reach: u64, pub held: u64, pub used: u64 }
+
+/// The number of the conversation that a request goes to. `offers.len()` stands for a new one.
+/// That is the one with most of its tokens. If none has any, it is an empty one, a new one, or the one that was not used for the longest time.
+pub fn choose(offers: [Offer], most: u64) -> u64 {
+    let best = offers.len()
+    for i in 0u64..offers.len() {
+        if offers[i].reach > 0 && (best == offers.len() || offers[i].reach > offers[best].reach) { best = i }
+    }
+    if best < offers.len() { return best }
+    for i in 0u64..offers.len() { if offers[i].held == 0 { return i } }
+    if offers.len() < most || offers.is_empty() { return offers.len() }
+    let old: u64 = 0
+    for i in 1u64..offers.len() { if offers[i].used < offers[old].used { old = i } }
+    old
+}
+
+/// Finds the conversation for the tokens of a request, and goes to the last place that agrees with them.
+/// Returns its number, which stays the same, and how many of the tokens it has read already.
+pub fn Shelf.start(mut h: Shelf, ids: [u32]) -> (u64, u64) needs { Mlx } fails { MlxError } {
+    let offers: Vec<Offer> = []
+    for x in h.seats { offers.push(Offer { reach: x.session.reach(ids), held: x.session.ids.len(), used: x.used }) }
+    let i = choose(offers, h.most)
+    if i == h.seats.len() { h.seats.push(Seat { session: Session.new(h.points), used: 0 }) }
+    h.clock += 1
+    h.seats[i].used = h.clock
+    let n = h.seats[i].session.start(ids)?
+    (i, n)
+}
+
+/// Forgets all conversations.
+pub fn Shelf.clear(mut h: Shelf) needs { Mlx } { for i in 0u64..h.seats.len() { h.seats[i].session.clear() } }

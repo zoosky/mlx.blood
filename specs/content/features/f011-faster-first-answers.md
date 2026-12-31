@@ -2,7 +2,7 @@
 title: "Faster first answers"
 uid: 01a2cb83-bbdb-7378-ae0d-2b32cb8b006f
 alias: "f011"
-state: "proposed"
+state: "in_progress"
 priority: "medium"
 complexity: "high"
 epic: "e001"
@@ -15,14 +15,14 @@ acceptance:
   - text: "A second session of OpenCode in the same project begins its first answer in under 1 s, with the title request."
     done: false
   - text: "Two conversations that take turns both go on from their points, and neither reads its earlier messages again."
-    done: false
+    done: true
   - text: "Changing between conversations gives the same bytes as each one alone, read in the same steps. `check` compares this."
-    done: false
+    done: true
   - text: "The memory for conversations has a limit, and stays under it in 100 changes between conversations."
     done: false
   - text: "One answer alone is as fast as before, within 3%."
     done: false
-file_refs: ["server/engine.blood", "src/session.blood", "src/model.blood", "src/attn.blood"]
+file_refs: ["server/engine.blood", "src/session.blood", "src/model.blood", "src/attn.blood", "src/shelf.blood", "src/shelf_tests.blood", "src/check.blood", "check/server.py"]
 related: ["e001", "f009", "f010"]
 ---
 
@@ -62,15 +62,27 @@ The times are calculated from the measurements of F010, not measured. E is the o
 
 **Memory:** the 8 visits that keep everything need 32 KB for each token, and a point 173 MB. So a kept beginning of 4,600 tokens takes about 320 MB. A conversation of 100,000 tokens takes 3.3 GB and its points. The limit has to count bytes, and not conversations.
 
+## Results of step 1
+
+Measured on 2026-12-31:
+
+- **A change between conversations costs nothing that can be measured.** With two conversations of about 4,100 tokens, a token took 23.8 ms when they took turns after every token, and 24.2 ms in one conversation. Each is the mean of 5 rounds of 100 tokens, on a busy Mac.
+- **They do not mix.** `check` lets two conversations change after every step, past the window of 1,023 tokens, and then goes back in each. All bytes equal those of each one alone. A version that sent every request to the first conversation failed the check, and one that chose the shorter match failed a unit test.
+- **In the server,** two conversations of 3 questions in turn each went on from their own point, and each knew its own name.
+
+The server holds 2 conversations until step 2 limits the bytes. That is enough for an agent and its title: the title no longer clears the conversation of the agent. Two conversations of 100,000 tokens would need about 8 GB with their points.
+
+It still ends one answer before it begins the next, so the first answer of OpenCode is not faster yet.
+
 ## Risks
 
 - **Mixed conversations.** A mistake here would give one program the text of another. So the check compares bytes, with two conversations that change after every step.
-- **Speed.** A change between conversations may cost time that is not known yet. Step 1 measures it before the rest is built.
+- **Speed.** A change between conversations could have cost time. Step 1 measured that it does not.
 - **Waiting.** A long question of one program stops the answers of the others until it is read, about 47 s for 32,000 tokens. Then turns are needed there too, for example a token for the others after each 512 tokens.
 
 ## Steps
 
-1. Several conversations in memory, with the check, and the cost of a change.
+1. **Done.** Several conversations in memory, with the check, and the cost of a change.
 2. The limit for the memory.
 3. Taking turns.
 4. Keeping the beginning.

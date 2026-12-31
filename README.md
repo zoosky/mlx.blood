@@ -59,7 +59,7 @@ It has the chat interface of OpenAI, whole and streamed, for programs on this Ma
 | `--port N` | 8090 if not given |
 | `--effort NAME` | How much the model thinks when a request has no `reasoning_effort`. `none` if not given |
 
-The thinking comes in `reasoning_content`. Tools work, with `tool_choice` as `auto` or `none`. What would change the answer and is not supported, such as `n`, `response_format`, or a forced call, gets an error. Unknown fields are ignored. The coding agent OpenCode works with it, see [F010](specs/content/features/f010-coding-agent.md) for its settings. It takes as much memory as `mlx-blood`, and up to 0.7 GB for its places to go on from, so do not run both next to other large models.
+The thinking comes in `reasoning_content`. Tools work, with `tool_choice` as `auto` or `none`. What would change the answer and is not supported, such as `n`, `response_format`, or a forced call, gets an error. Unknown fields are ignored. The coding agent OpenCode works with it, see [F010](specs/content/features/f010-coding-agent.md) for its settings. It takes as much memory as `mlx-blood`, and for each of the 2 conversations that it keeps in memory up to 0.7 GB for its places to go on from, so do not run both next to other large models.
 
 ## Source
 
@@ -78,6 +78,7 @@ The thinking comes in `reasoning_content`. Tools work, with `tool_choice` as `au
 | `src/sampler.blood` | Draws the next token |
 | `src/request.blood` | The messages and tools of a request in the format of OpenAI, as tokens |
 | `src/session.blood` | Saved points in a conversation, to go on from |
+| `src/shelf.blood` | Several conversations in memory, and which one a request goes to |
 | `cli/` | The program `mlx-blood`, which has no right to the network |
 | `server/` | The program `mlx-blood-server` |
 | `src/tokenizer.blood` | Text to tokens and back |

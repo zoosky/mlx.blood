@@ -30,7 +30,7 @@ Inkling 2 Mini runs in llama.blood only on NVIDIA GPUs. mlx.blood runs it on a M
 | F008 | A line editor for the questions. Done |
 | F009 | A server for other programs, with tool calls. Done |
 | F010 | A real coding agent, OpenCode, on the server. Done |
-| F011 | Faster first answers for agents. Proposed |
+| F011 | Faster first answers for agents. In progress |
 
 F003 comes before F004, because work on speed changes the code that the checks protect.
 

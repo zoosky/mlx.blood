@@ -133,6 +133,7 @@ priv fn read_on(m: Model, mut c: Session, ids: [u32], sizes: [u64]) -> Vec<Vec<u
     }
     out
 }
+
 /// Going on from a saved point must give the same bytes as a session that never saved, with other tokens in between. Points are before and after the
 /// 1,023 tokens of a window, and the tokens after them fill all buffers twice.
 priv fn check_points(m: Model, ids: [u32]) needs { Mlx, std.sys.Fs, std.sys.Stdio } fails { MlxError } {
@@ -176,6 +177,54 @@ priv fn check_points(m: Model, ids: [u32]) needs { Mlx, std.sys.Fs, std.sys.Stdi
     say("ok     points: going on from ${marks[0]} and ${marks[1]} tokens gives the same numbers again")?
 }
 
+/// Two conversations that change after every step must give the bytes that each gives alone, and requests must find their own.
+priv fn check_talks(m: Model, ids: [u32]) needs { Mlx, std.sys.Fs, std.sys.Stdio } fails { MlxError } {
+    let before = mlx_active()
+    let texts: Vec<Vec<u32>> = [ids.to_vec(), ids[7..ids.len()].to_vec()]
+    // Both go past the window of 1,023 tokens, at different steps.
+    let sizes: Vec<Vec<u64>> = [[512, 188, 1, 1, 400, 1, 1, 60], [100, 1, 512, 1, 380, 1, 100, 1]]
+    let alone: Vec<Vec<Vec<u8>>> = []
+    for k in 0u64..2 {
+        let c = Session.new(0)
+        alone.push(read_on(m, mut c, texts[k], sizes[k])?)
+        c.clear()
+    }
+    let h = Shelf.new(2, 2)
+    let at: Vec<u64> = [0, 0]
+    for k in 0u64..2 {
+        let (i, n) = h.start(texts[k])?
+        if i != k || n != 0 { fail MlxError { message: "a new conversation did not get a place of its own" } }
+        // The place is free as long as nothing was read.
+        let end = sizes[k][0]
+        if read_on(m, mut h.seats[k].session, texts[k], [end])?[0] != alone[k][0] { fail MlxError { message: "a second conversation changes the numbers" } }
+        h.seats[k].session.save()?
+        at[k] = end
+    }
+    for s in 1u64..sizes[0].len() {
+        for k in 0u64..2 {
+            let n = sizes[k][s]
+            if read_on(m, mut h.seats[k].session, texts[k], [n])?[0] != alone[k][s] { fail MlxError { message: "step $s of conversation $k differs from the one alone" } }
+            at[k] += n
+        }
+    }
+    // Back to the first point of each, by its tokens, and the same way again.
+    for k in [1u64, 0] {
+        let n = sizes[k][0]
+        let ask = texts[k][0..n + sizes[k][1]].to_vec()
+        ask.push(if texts[k][ask.len()] == 5 { 6 } else { 5 })
+        let (i, had) = h.start(ask)?
+        if i != k || had != n { fail MlxError { message: "a request with $n known tokens went to conversation $i with $had" } }
+        if read_on(m, mut h.seats[k].session, texts[k], sizes[k][1..sizes[k].len()])? != alone[k][1..alone[k].len()].to_vec() { fail MlxError { message: "going back in conversation $k gives other numbers" } }
+    }
+    // A third one takes the place of the one that was used first, and leaves the other.
+    let (third, _) = h.start(ids[40..90])?
+    let (kept, had) = h.start(texts[0][0..at[0]])?
+    if third != 1 || kept != 0 || had != at[0] { fail MlxError { message: "a third conversation took the wrong place" } }
+    h.clear()
+    if mlx_active() > before + 50_000_000 { fail MlxError { message: "the conversations left ${(mlx_active() - before) / 1_000_000} MB" } }
+    say("ok     conversations: two that take turns give the same numbers as each alone")?
+}
+
 pub fn check_model(dir: str, from: str) needs { Mlx, std.sys.Fs, std.sys.Stdio } fails { MlxError } {
     let texts = read_texts("$from/reference.bin")?
     check_texts(dir, "$from/texts.json")?
@@ -199,6 +248,7 @@ pub fn check_model(dir: str, from: str) needs { Mlx, std.sys.Fs, std.sys.Stdio }
     bad += report("its end, token by token", end, long[0].split - long[0].first, LONG_END)?
     bad += report("long text", run(m, long, false, false)?, 0, LONG)?
     check_points(m, long[0].ids)?
+    check_talks(m, long[0].ids)?
     say("peak ${mlx_peak() / 1_000_000} MB")?
     if bad > 0 { fail MlxError { message: "$bad of 6 comparisons are above their limit" } }
     say("all checks pass")?

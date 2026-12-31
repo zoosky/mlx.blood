@@ -1,0 +1,22 @@
+namespace mlx
+
+test "a request goes to the conversation with most of its tokens" {
+    assert choose([], 2) == 0
+    let a = Offer { reach: 0, held: 50, used: 1 }
+    let b = Offer { reach: 30, held: 90, used: 2 }
+    let c = Offer { reach: 40, held: 40, used: 3 }
+    assert choose([a, b, c], 3) == 2
+    assert choose([c, b, a], 3) == 0
+    // One that agrees is used, though there is room.
+    assert choose([a, b], 9) == 1
+}
+test "without a conversation that agrees, the oldest one gives way last" {
+    let a = Offer { reach: 0, held: 50, used: 7 }
+    let b = Offer { reach: 0, held: 90, used: 2 }
+    let empty = Offer { reach: 0, held: 0, used: 9 }
+    assert choose([a, b], 3) == 2
+    assert choose([a, b], 2) == 1
+    assert choose([b, a], 2) == 0
+    assert choose([a, b, empty], 3) == 2
+    assert choose([a, empty], 9) == 1
+}
