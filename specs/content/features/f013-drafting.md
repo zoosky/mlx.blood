@@ -136,6 +136,27 @@ The speed, for the first 120 tokens of an answer. Each is the best of 4 runs, in
 
 Copying alone will hardly reach the 1.4 times of the acceptance criteria, because a step with guesses takes longer. That is for the drafter.
 
+## What we learn from blood-mlx
+
+[blood-mlx](https://github.com/franalgaba/blood-mlx) runs another model, Qwen4-35B-A3B, in Blood with MLX. It has a DFlash2 drafter of the same form as ours: 5 layers, blocks of 8, and 16 candidates. Its licence is MIT, so code can be used with its notice. We read the code at b1bb034 and did not run it. The times are its own, on an M3 Ultra.
+
+**To take over in step 3:**
+
+- **The drafter costs 2.4 ms per round there**, where we assumed 5. Its hidden size is 2,048, and ours is 2,304. It packs the weights of the drafter to 4 bits when it loads them. How many right guesses that costs is not told, so we begin with the full weights and measure both.
+- **The choice of candidates on the GPU:** the best 16 of each of 32 parts of the vocabulary, then the best 16 of those, and then the path through the 7 places.
+- **The context of all 5 layers in one product**, because their keys and values come from the same input.
+- **Copying first, and the drafter only if there is nothing to copy.** There, copying needs 3 equal tokens and 2 to guess, and pauses for 2 rounds after a round without a right guess. The best rule for us has to be measured with the drafter.
+
+**For step 4:** with several tokens in a step, it sorts the pairs of token and expert by the expert, so that rows with the same expert are computed next to each other. A round of 8 tokens takes 19.4 ms without the drafter there, 2.1 times a single token. Ours takes 2.4 times.
+
+**A limit of MLX:** it hands work to the GPU early when the arrays of a batch pass a limit of megabytes, and blood-mlx avoids that. In F004 a higher limit made our program slower. Now the best of 3 runs was 43.7 tokens per second with `MLX_MAX_MB_PER_BUFFER=1000`, 43.7 with 100000, and 41.7 without. The load of the Mac was at 46, so this is only a hint, to be measured again.
+
+**To do otherwise:**
+
+- **The same answer.** It says that drafting does not change an answer. Of its 5 recorded pairs in `bench/`, `short_code` has another text with drafting than without. Our step 1 is there for that.
+- **Conversations.** When it goes on from a kept prompt, its drafter begins without the tokens before. An agent does that in every step. So our caches of the drafter must be kept, saved, and taken back with the conversation.
+- **Temperature.** It drafts only at temperature 0. Ours must also work above it, because 1 is the default.
+
 ## What we do not take from MTPLX
 
 Its code. Its notice asks every product that includes it to show "Powered by MTPLX". The ideas are described there, and llama.blood and the publishers of the drafters are the sources for the formulas.
