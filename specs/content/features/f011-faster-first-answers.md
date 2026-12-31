@@ -114,7 +114,14 @@ These are the recorded requests again. With OpenCode itself in the sandbox, the 
 - **The beginning changes** with the directory, the date, and the tools. Then it is read again once.
 - **The first session** is not faster than reading allows, about 5 s.
 
-**The second session of OpenCode did not finish its task.** The sandbox refused a `<<` text of zsh, and then the model ran commands such as `true` in 37 steps, while it thought that it should use the tool `edit`, until the time was over. The method was right, but its tests were missing. The server is not the reason as far as this can show it: the same 4 requests give the same answers with temperature 0 with a kept beginning and without. With 16 seeds, 11 of 16 answers were such commands on a fresh server, and 14 and 11 after other requests. More thinking did not help, with `low` or `medium`. Whether another implementation of the model does the same was not tried. In [F010](/features/f010-coding-agent) the same task worked.
+**The second session of OpenCode did not finish its task.** The sandbox refused a `<<` text of zsh, and then the model ran commands such as `true` in 37 steps, while it thought that it should use the tool `edit`, until the time was over. The method was right, but its tests were missing. The server is not the reason as far as this can show it: the same 4 requests give the same answers with temperature 0 with a kept beginning and without. With 16 seeds, 11 of 16 answers were such commands on a fresh server, and 14 and 11 after other requests. More thinking did not help, with `low` or `medium`. Ollama 0.40.25 does the same with the same model:
+
+| Useless commands in 16 answers | This server | Ollama |
+| --- | --- | --- |
+| After the refusal | 14 | 14 |
+| In the loop | 10 | 13 |
+
+Both read the same number of tokens, and with temperature 0 both began 3 requests with the same command. So it is the model that gets stuck here, and not this program. The history of these requests came from this server, so the test says nothing about how often such a loop begins. In [F010](/features/f010-coding-agent) the same task worked.
 
 ## Risks
 
