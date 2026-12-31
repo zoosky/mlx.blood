@@ -109,3 +109,12 @@ clang -dynamiclib -O2 -fobjc-arc -o gpu_time.dylib ../check/gpu_time.m -framewor
 GPU_OUT=a.tsv DYLD_INSERT_LIBRARIES=$PWD/gpu_time.dylib $P generate $M w/p0.json 40; python3 ../check/gpu_time.py a.tsv
 GPU_OUT=b.tsv MLX_MAX_OPS_PER_BUFFER=0 DYLD_INSERT_LIBRARIES=$PWD/gpu_time.dylib $P generate $M w/p0.json 24; python3 ../check/gpu_time.py b.tsv x
 ```
+
+## The coding agent
+
+`agent.py` lets OpenCode do 10 small tasks with the server, and judges them with checks that the agent does not see. OpenCode runs commands without asking, so the script puts it in a sandbox of macOS, and stops if the sandbox does not hold. It needs `opencode` and `node`, and the ports 8090 to 8092. See F012 for the results.
+
+```sh
+python3 check/agent.py work/agent selftest       # the checks and the sandbox, without the model
+python3 check/agent.py work/agent $M             # about 9 minutes, or name some tasks
+```
