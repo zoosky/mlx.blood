@@ -1,11 +1,12 @@
 /// Inkling 2 Mini on Apple Silicon through MLX's C API. The gates are those of the experiment that this began as, see README.md.
 ///   mlx-blood chat DIR [TEXT] [-n N] [--system TEXT] [--effort none|minimal|low|medium|high|xhigh|max]
-///                      [--temp T] [--top-p P] [--seed N]
+///                      [--temp T] [--top-p P] [--seed N] [--draft none|copy]
 ///                      the answer to TEXT, or to stdin if that is -. The answer goes to stdout as it is made, the thinking of the
 ///                      model and the times go to stderr. Without -n, it ends after 8,192 tokens.
 ///                      Without TEXT, it is a conversation. On a terminal it has an editor, see editor.blood. Otherwise every line of
 ///                      stdin is a question.
 ///                      Tokens are drawn with temperature 1 unless --temp is given. With --temp 0, it is always the most likely one.
+///                      It guesses tokens from the text so far, which changes the speed and not the answer. --draft none turns that off.
 ///   mlx-blood tokenize DIR TEXTS [chat]
 ///                      the tokens of every text in the JSON list TEXTS, with chat as a question
 ///   mlx-blood bridge       gate 1: a matrix product on the GPU against the CPU
@@ -220,7 +221,7 @@ pub fn run_command(args: [str]) -> u8 needs { Mlx, std.sys.Stdio, std.sys.Env, s
             "visits" if args.len() >= 4 => visits(args[1], args[2], number(args[3])?, args.len() > 4 && args[4] == "plain", args.len() > 5 && args[5] == "precise")?
             "inputs" if args.len() == 3 => inputs(args[1], number(args[2])?)?
             "generate" if args.len() >= 4 => generate(args[1], read_ids(args[2])?, number(args[3])?, args.len() > 4 && args[4] == "plain")?
-            _ => fail MlxError { message: "usage: mlx-blood chat DIR [TEXT] [-n N] [--system TEXT] [--effort NAME] [--temp T] [--top-p P] [--seed N] | tokenize DIR TEXTS [chat] | bridge | decode DIR | check DIR [FROM] | compare DIR FILE [plain] | trace DIR IDS OUT [plain] [SPLIT] | visits DIR REF T [plain [precise]] | inputs REF T | generate DIR IDS N [plain]" }
+            _ => fail MlxError { message: "usage: mlx-blood chat DIR [TEXT] [-n N] [--system TEXT] [--effort NAME] [--temp T] [--top-p P] [--seed N] [--draft none|copy] | tokenize DIR TEXTS [chat] | bridge | decode DIR | check DIR [FROM] | compare DIR FILE [plain] | trace DIR IDS OUT [plain] [SPLIT] | visits DIR REF T [plain [precise]] | inputs REF T | generate DIR IDS N [plain]" }
         }
         0
     } catch {

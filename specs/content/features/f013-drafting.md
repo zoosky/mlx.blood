@@ -18,7 +18,7 @@ acceptance:
     done: false
   - text: "Conversations, points, and answers in turn work with drafting, and all checks pass."
     done: false
-file_refs: ["src/array.blood", "src/attn.blood", "src/model.blood", "src/experts.blood", "server/engine.blood"]
+file_refs: ["src/array.blood", "src/attn.blood", "src/model.blood", "src/experts.blood", "src/guesser.blood", "src/session.blood", "src/chat.blood", "server/engine.blood"]
 related: ["e001", "f004", "f009", "f012"]
 ---
 
@@ -66,7 +66,7 @@ This is an estimate, because the text was not in the exact format of the model.
 ## Plan
 
 1. **Same results.** Done, see below. Find why a token gets other logits in a longer step, and make them equal for up to 8 tokens.
-2. **Rounds with copied text.** Guess, check, keep what is right, and take back the rest from all caches. This needs no new model and tests everything that a drafter needs too.
+2. **Rounds with copied text.** Done, see below. Guess, check, keep what is right, and take back the rest from all caches. This needs no new model and tests everything that a drafter needs too.
 3. **The drafter**, with the rule for temperatures above 0: a guess stays with the probability that keeps the model's own distribution.
 4. **Cheaper steps**, if the times then show that it matters: read an expert once when several tokens of a step choose it.
 
@@ -103,6 +103,38 @@ These are the fastest steps of 4 rounds, in turns with the program before, becau
 The last row can be chance (p is about 0.2). Every call was right in both. In the other answers the model refused, wrote the call as text, or only said that it had written the file. Two tests of `check/server.py` depended on the exact words of the model, and no longer do.
 
 Steps of more than 8 tokens, which read a prompt, are as before and still differ from single tokens in the last bits. Drafting does not mix the two.
+
+## Step 2: guesses from the text so far
+
+`chat` and the server now guess tokens by copying. `--draft none` turns it off, and `--draft copy` is the default.
+
+- **Where a guess comes from.** `Guesser` keeps the last place of every pair of tokens in the conversation. If the last 2 tokens stood there before, it guesses what followed: 1 token, 3 if at least 4 tokens are the same, and 7 if at least 10 are. In a replay of the sessions of F012 with the step times above, this rule was the best of 9, each tried with 2, 3, and 4 equal tokens: 57.8 tokens per second expected. That is an estimate, and the rule was chosen on the same sessions.
+- **How it is checked.** `attempt` runs the last token and the guesses in one step. Then it draws the token after each of them in order, with the same random numbers as without guesses, and stops at the first that is not as guessed. So an answer does not depend on the guesses, at any temperature.
+- **Taking back.** The keys and values of wrong guesses are written over by the next step. The 4 convolutions of a layer keep all inputs of the step until it is known how many tokens were right.
+- **Special tokens** can only be the last guess, and the end of an answer is never guessed.
+
+`./mlx-blood check` makes 60 tokens with 0 to 7 guesses in a step, right and wrong ones, past the window and past the first buffers, with temperature 0 and 1. The tokens and the last logits must be the same as without guesses.
+
+17 recorded requests of F012 and 2 questions for prose, each with the same seed with and without guesses, at most 300 tokens: **all 19 answers were the same.**
+
+| Answers | Tokens | Steps | Tokens per step |
+| --- | --- | --- | --- |
+| Of the agent | 2,799 | 2,032 | 1.38 |
+| Prose | 598 | 571 | 1.05 |
+
+The speed, for the first 120 tokens of an answer. Each is the best of 4 runs, in turns:
+
+| Answer | Steps | With guesses | Without |
+| --- | --- | --- | --- |
+| Agent, "tests" | 62 | 60.5 per second | 38.9 |
+| Agent, "rename" | 95 | 42.0 | 39.1 |
+| Agent, "report" | 94 | 39.5 | 38.2 |
+| Prose, a story | 109 | 37.5 | 30.9 |
+| Prose, a bicycle | 113 | 41.5 | 37.8 |
+
+**These times are not reliable.** A build kept the load of the Mac at about 40, and runs of the same answer differed by up to a factor of 2. They have to be measured again on a quiet computer. The numbers of steps do not depend on the load. Without guesses, the program was at 42.9 and 42.6 tokens per second for the prose, and the one before this feature at 43.6 and 43.3.
+
+Copying alone will hardly reach the 1.4 times of the acceptance criteria, because a step with guesses takes longer. That is for the drafter.
 
 ## What we do not take from MTPLX
 

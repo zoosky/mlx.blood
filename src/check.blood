@@ -204,6 +204,38 @@ priv fn check_steps(m: Model, ids: [u32]) needs { Mlx, std.sys.Fs, std.sys.Stdio
     say("ok     steps: 1 to $FEW tokens at a time give the same numbers")?
 }
 
+/// An answer with guesses, right and wrong ones, must have the tokens and in the end the logits of the answer without them, also when the wrong
+/// ones went past the window or into new buffers.
+priv fn check_guesses(m: Model, ids: [u32]) needs { Mlx, std.sys.Fs, std.sys.Stdio } fails { MlxError } {
+    for lead in [[512u64, 496], [1000u64, 526]] {
+        for temp in [0.0f32, 1.0f32] {
+            let want: Vec<u32> = []
+            let end: Vec<u8> = []
+            for guessing in [false, true] {
+                let c = Session.new(1)
+                let by = Sampler.new(temp, 0.95f32, 5)
+                let _ = read_on(m, mut c, ids, lead)?
+                let made: Vec<u32> = [by.next(c.logits ?? fail MlxError { message: "a step gave no logits" })?]
+                let round: u64 = 0
+                while made.len() < 60 {
+                    let next = [made[made.len() - 1]].to_vec()
+                    // 0 to 7 guesses, of which the first 0 to 7 are right.
+                    if guessing { for k in 0u64..std.num.min(round % 8, 60 - made.len() - 1) { next.push(if k < round * 5 % 9 { want[made.len() + k] } else { want[made.len() + k] ^ 1 }) } }
+                    for id in c.attempt(m, next, mut by)? { made.push(id) }
+                    round += 1
+                }
+                let last = (c.logits ?? fail MlxError { message: "a step gave no logits" }).bytes(200058, 4)?
+                c.clear()
+                if !guessing {
+                    want = made
+                    end = last
+                } else if made != want || last != end { fail MlxError { message: "guesses change the answer after ${lead[0] + lead[1]} tokens" } }
+            }
+        }
+    }
+    say("ok     guesses: an answer is the same with right and wrong ones")?
+}
+
 /// Two conversations that change after every step must give the bytes that each gives alone, and requests must find their own.
 priv fn check_talks(m: Model, ids: [u32]) needs { Mlx, std.sys.Fs, std.sys.Stdio } fails { MlxError } {
     let before = mlx_active()
@@ -328,6 +360,7 @@ pub fn check_model(dir: str, from: str) needs { Mlx, std.sys.Fs, std.sys.Stdio }
     bad += report("its end, token by token", end, long[0].split - long[0].first, LONG_END)?
     bad += report("long text", run(m, long, false, false)?, 0, LONG)?
     check_steps(m, long[0].ids)?
+    check_guesses(m, long[0].ids)?
     check_points(m, long[0].ids)?
     check_talks(m, long[0].ids)?
     say("peak ${mlx_peak() / 1_000_000} MB")?

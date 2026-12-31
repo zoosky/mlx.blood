@@ -1,0 +1,33 @@
+namespace mlx
+
+priv fn after(ids: [u32], most: u64) -> Vec<u32> {
+    let g = Guesser.new(true)
+    for id in ids { g.push(id) }
+    g.next(most, 1000, 1001)
+}
+
+test "guesses are what followed the last time" {
+    assert after([], 7) == []
+    assert after([5], 7) == []
+    assert after([1, 2, 3, 4], 7) == []
+    // Two tokens that stood there before give one guess, 4 give 3, and 10 give 7.
+    assert after([1, 2, 3, 4, 9, 1, 2], 7) == [3]
+    assert after([1, 2, 3, 4, 5, 6, 7, 8, 9, 20, 1, 2, 3, 4], 7) == [5, 6, 7]
+    let long: Vec<u32> = [(i % 30).to_u32() for i in 0u64..40]
+    assert after(long, 7) == [10, 11, 12, 13, 14, 15, 16]
+    assert after(long, 2) == [10, 11]
+    assert after(long, 0) == []
+    // The later place counts.
+    assert after([1, 2, 3, 1, 2, 4, 1, 2], 7) == [4]
+    // A repetition that overlaps itself ends with the text.
+    assert after([7, 7, 7], 7) == [7]
+}
+test "a guesser that is off does not guess" {
+    let g = Guesser.new(false)
+    for id in [1u32, 2, 3, 1, 2] { g.push(id) }
+    assert g.next(7, 1000, 1001).is_empty()
+}
+test "guesses end at special tokens" {
+    assert after([1, 2, 3, 4, 5, 1000, 7, 1, 2, 3, 4], 7) == [5, 1000]
+    assert after([1, 2, 3, 4, 5, 1001, 7, 1, 2, 3, 4], 7) == [5]
+}

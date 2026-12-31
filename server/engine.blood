@@ -22,6 +22,9 @@ priv struct Job {
     reply: Reply
     /// The JSON of the call that the model writes.
     call: str
+    guess: mlx.Guesser
+    /// The steps after the first token.
+    rounds: u64
     /// The token that was made last, and that the model has not read.
     last: Option<u32>
     /// The number of its conversation, once it has one.
@@ -47,12 +50,13 @@ pub struct Engine {
     jobs: Vec<Job>
     /// How much the model thinks when a request does not say it.
     pub effort: str
+    draft: bool
     /// Makes the IDs of the answers differ from those before a restart.
     boot: str
 }
 
-pub fn Engine.new(move tok: mlx.Tokenizer, move model: mlx.Model, effort: str, boot: str, limit: u64) -> Engine needs { mlx.Mlx } {
-    Engine { tok: move tok, model: move model, shelf: mlx.Shelf.new(TALKS, POINTS, limit), clock: 0, jobs: [], effort: effort.clone(), boot: boot.clone() }
+pub fn Engine.new(move tok: mlx.Tokenizer, move model: mlx.Model, effort: str, draft: bool, boot: str, limit: u64) -> Engine needs { mlx.Mlx } {
+    Engine { tok: move tok, model: move model, shelf: mlx.Shelf.new(TALKS, POINTS, limit), clock: 0, jobs: [], effort: effort.clone(), draft, boot: boot.clone() }
 }
 pub fn Engine.waiting(en: Engine) -> u64 { en.jobs.len() }
 
@@ -65,7 +69,7 @@ pub fn Engine.add(mut en: Engine, id: u64, body: [u8], created: i64, seed: u64) 
     en.jobs.push(Job {
         id, by: mlx.Sampler.new(ask.temp, ask.top_p, ask.seed ?? seed), answer, stops: Stops.new(ask.stops),
         reply: Reply.new("chatcmpl-${en.boot}-$id", created, stream, ask.usage, ask.prompt.len()),
-        ask, call: "", last: .None, seat: .None, turn: 0, missed: 0, done: false, broken: false, sent: 0, came: std.perf.now_ns(), first: 0,
+        ask, call: "", guess: mlx.Guesser.new(en.draft), rounds: 0, last: .None, seat: .None, turn: 0, missed: 0, done: false, broken: false, sent: 0, came: std.perf.now_ns(), first: 0,
     })
     stream
 }
@@ -165,7 +169,16 @@ priv fn Engine.step(mut en: Engine, i: u64) needs { mlx.Mlx, std.sys.Fs, std.sys
 priv fn Engine.compute(mut en: Engine, i: u64) needs { mlx.Mlx, std.sys.Fs, std.sys.Stdio } fails { mlx.MlxError } {
     let k = en.jobs[i].seat ?? fail mlx.MlxError { message: "a request has no conversation" }
     if en.jobs[i].last is .Some(id) {
-        en.shelf.seats[k].session.read(en.model, [id])?
+        let ids: Vec<u32> = [id]
+        let left = en.jobs[i].ask.limit - en.jobs[i].reply.made
+        for x in en.jobs[i].guess.next(left - 1, en.tok.first_special, en.jobs[i].answer.stop) { ids.push(x) }
+        en.jobs[i].rounds += 1
+        for x in en.shelf.seats[k].session.attempt(en.model, ids, mut en.jobs[i].by)? {
+            en.jobs[i].guess.push(x)
+            en.accept(i, x)
+            if en.jobs[i].done { break }
+        }
+        return
     } else {
         let all = en.jobs[i].ask.prompt.len()
         let at = en.shelf.seats[k].session.ids.len()
@@ -184,7 +197,9 @@ priv fn Engine.compute(mut en: Engine, i: u64) needs { mlx.Mlx, std.sys.Fs, std.
         en.shelf.fit(busy, 0)
     }
     let id = en.jobs[i].by.next(en.shelf.seats[k].session.logits ?? fail mlx.MlxError { message: "there are no logits" })?
-    if en.jobs[i].reply.made == 0 { en.jobs[i].first = std.perf.now_ns() }
+    en.jobs[i].first = std.perf.now_ns()
+    for x in en.jobs[i].ask.prompt { en.jobs[i].guess.push(x) }
+    en.jobs[i].guess.push(id)
     en.accept(i, id)
 }
 
@@ -230,6 +245,6 @@ priv fn Engine.end(mut en: Engine, i: u64, reason: str) needs { std.sys.Stdio } 
     en.jobs[i].done = true
     let j = en.jobs[i]
     let now = std.perf.now_ns()
-    let speed = if j.reply.made > 1 && now > j.first { ", ${std.f64.round((j.reply.made - 1).to_f64() * 1e10f64 / (now - j.first).to_f64()) / 10.0f64} per second" } else { "" }
+    let speed = if j.reply.made > 1 && now > j.first { ", ${std.f64.round((j.reply.made - 1).to_f64() * 1e10f64 / (now - j.first).to_f64()) / 10.0f64} per second in ${j.rounds} steps" } else { "" }
     std.sys.Stdio.eprintln("${j.reply.id}: ${j.reply.asked} tokens, ${j.reply.cached} of them in the caches, first token after ${std.f64.round(mlx.ms(j.came, j.first)) / 1000.0f64} s, answer ${j.reply.made} tokens$speed, $reason")
 }

@@ -149,7 +149,7 @@ test "the convolution and the rounding equal the array operations" (seed: u64) {
         let want = ops_convolve(r, old, taps, false, 5, 2304)
         let got = convolve(x, old, taps, 5)
         assert apart(got.0, want.0.add(r).scale(0.4472135954999579f32).rounded(), 11520)? < 0.005f32
-        assert apart(got.1.rounded(), want.1, 6912)? == 0.0f32
+        assert apart(got.1.slice([5, 0, 8, 2304]).rounded(), want.1, 6912)? == 0.0f32
     }
 }
 

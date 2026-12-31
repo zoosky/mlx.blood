@@ -260,7 +260,7 @@ pub fn Model.step(m: Model, mut s: Stream, ids: [u32], all: bool) -> Arr needs {
         let heads = attention(l.attn, xin, mut mem, s.pos, t)
         let wo = if t <= FEW { few_product(heads, l.attn.wo, 1, t, 3072, D, true) } else { heads.project(l.attn.wo) }
         let ca = convolve(wo, mem.ha, l.attn.taps, t)
-        mem.ha = ca.1
+        mem.ha = mem.rest(ca.1, t, D)
         let aout = ca.0
         let run = if first { aout } else { (stack.pop() ?? base).add(aout) }
         stack.push(run)
@@ -268,7 +268,7 @@ pub fn Model.step(m: Model, mut s: Stream, ids: [u32], all: bool) -> Arr needs {
         let min = if looped { blend([y], bank, l.ctrl[1], [l.mlp_norm], t).reshape([t, D]) } else { rms_norm(y, l.mlp_norm, t) }
         let sums = experts(l.moe, min, t, s.plain)
         let cm = convolve(sums, mem.hm, l.mlp_taps, t)
-        mem.hm = cm.1
+        mem.hm = mem.rest(cm.1, t, D)
         if t > 16 { mem.own_taps() }
         s.mem[v] = mem
         let _old = stack.pop() ?? base
@@ -381,5 +381,40 @@ pub fn Stream.back(mut s: Stream, p: Point) needs { Mlx } fails { MlxError } {
     for a in old { a.free() }
     mlx_release(mark)
     s.pos = p.pos
+}
+/// Undoes all but the first `kept` tokens of the last step, which had `t`.
+priv fn Stream.take_back(mut s: Stream, t: u64, kept: u64) needs { Mlx } {
+    let mark = mlx_mark()
+    let old = s.held()
+    for v in 0u64..VISITS {
+        let m = s.mem[v]
+        m.take_back(t.to_i32(), kept.to_i32())
+        s.mem[v] = m.kept()
+    }
+    for a in old { a.free() }
+    mlx_release(mark)
+    s.pos -= t - kept
+}
+
+/// Runs a token and guesses of those after it, at most FEW together, and draws the token after each of them, up to the first that is not as
+/// guessed. The caches keep the tokens that were right. So the answer is the one without guesses, whatever the guesses are: every token is drawn
+/// from the same logits with the same random number. Returns the drawn tokens, of which the caches do not have the last, and its logits.
+pub fn attempt(m: Model, mut s: Stream, ids: [u32], mut by: Sampler) -> (Vec<u32>, Arr) needs { Mlx, std.sys.Fs } fails { MlxError } {
+    if ids.is_empty() || ids.len() > FEW.to_u64() { fail MlxError { message: "${ids.len()} tokens in a step with guesses" } }
+    for v in 0u64..VISITS { s.mem[v].open = true }
+    let logits = advance(m, mut s, ids, true, "")?
+    let out: Vec<u32> = []
+    let mark = mlx_mark()
+    let row = logits
+    while out.is_empty() || (out.len() < ids.len() && out[out.len() - 1] == ids[out.len()]) {
+        let i = out.len().to_i32()
+        row = logits.slice([i, 0, i + 1, VOCAB])
+        out.push(by.next(row)?)
+    }
+    let kept = row.keep()
+    logits.free()
+    mlx_release(mark)
+    s.take_back(ids.len(), out.len())
+    (out, kept)
 }
 pub fn Point.free(p: Point) needs { Mlx } { for x in p.mem { for a in [x.k, x.v, x.hk, x.hv, x.ha, x.hm] { a.free() } } }

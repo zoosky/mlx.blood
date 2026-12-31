@@ -39,6 +39,7 @@ The answer goes to stdout as it is made. The model thinks first, and that goes t
 | `--temp T` | How freely tokens are drawn. 1 if not given, as the makers of the model set it. 0 always takes the most likely token |
 | `--top-p P` | Draws only from the most likely tokens that together reach the probability P. 1 if not given, which is all tokens |
 | `--seed N` | Gives the same answer again. Without it, the seed is random and shown before the answer |
+| `--draft none` | Does not guess tokens. Otherwise the program guesses the next tokens from the text so far and checks them in one step. That changes the speed, and not the answer |
 
 In a conversation, the model sees the questions and answers before. Enter sends a question, Ctrl-C stops an answer, and Ctrl-D ends the conversation. A question can have many lines: a pasted text stays one question, and Alt-Enter or Ctrl-J begins a new line, as does Shift-Enter in terminals that tell it from Enter. The arrows, Home, End, Ctrl-A, E, K, U, and W work as in a shell. From a pipe, every line is a question.
 
@@ -58,6 +59,7 @@ It has the chat interface of OpenAI, whole and streamed, for programs on this Ma
 | --- | --- |
 | `--port N` | 8090 if not given |
 | `--effort NAME` | How much the model thinks when a request has no `reasoning_effort`. `none` if not given |
+| `--draft none` | Does not guess tokens, see above |
 | `--cache GB` | The most memory for conversations, so that they need not be read again. 8 if not given |
 
 The thinking comes in `reasoning_content`. Tools work, with `tool_choice` as `auto` or `none`. What would change the answer and is not supported, such as `n`, `response_format`, or a forced call, gets an error. Unknown fields are ignored. The coding agent OpenCode works with it, see [F010](specs/content/features/f010-coding-agent.md) for its settings. It takes as much memory as `mlx-blood`, and the conversations. A single long one can go above the limit of `--cache`. Do not run both next to other large models.

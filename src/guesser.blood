@@ -1,0 +1,40 @@
+/// Guesses the next tokens of an answer from the text so far: where its last tokens stood before, the same may follow again. The model checks the
+/// guesses in one step, see `attempt`, so a wrong guess costs time and changes nothing.
+namespace mlx
+
+/// All tokens of the conversation, and for every pair of tokens the place after its last occurrence. One that is not `on` never guesses.
+pub struct Guesser { on: bool, ids: Vec<u32>, after: Map<u64, u64>, found: u64 }
+
+pub fn Guesser.new(on: bool) -> Guesser { Guesser { on, ids: [], after: Map.new(), found: 0 } }
+
+pub fn Guesser.push(mut g: Guesser, id: u32) {
+    if !g.on { return }
+    g.ids.push(id)
+    let n = g.ids.len()
+    if n < 2 { return }
+    let pair = (g.ids[n - 2].to_u64() << 32) | id.to_u64()
+    g.found = g.after.get(pair) ?? 0
+    g.after.insert(pair, n)
+}
+
+/// How many tokens to guess when the last `same` tokens stood there before. A wrong guess costs a fifth of a token, and a right one saves a whole
+/// one. This rule was the best of 9 in a replay of the sessions of F012.
+priv fn many(same: u64) -> u64 { if same >= 10 { 7 } else if same >= 4 { 3 } else { 1 } }
+
+/// The next tokens, at most `most` and at most 7. None of them is `stop`, and only the last one can be special, that is `special` or more, so
+/// that an answer which ends there has no more tokens in the caches.
+pub fn Guesser.next(g: Guesser, most: u64, special: u32, stop: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if g.found == 0 { return out }
+    let n = g.ids.len()
+    let same: u64 = 2
+    while same < 10 && same < g.found && g.ids[g.found - 1 - same] == g.ids[n - 1 - same] { same += 1 }
+    let end = std.num.min(g.found + std.num.min(many(same), most), n)
+    for i in g.found..end {
+        let id = g.ids[i]
+        if id == stop { break }
+        out.push(id)
+        if id >= special { break }
+    }
+    out
+}

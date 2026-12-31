@@ -26,20 +26,32 @@ pub struct Attn {
 }
 
 /// What a visit remembers: keys and values [room, 8, 128] in bfloat16, of which the first `used` rows count, and the last 3 inputs of its
-/// 4 convolutions.
+/// 4 convolutions. While `open`, the convolutions keep all inputs of the last step too, so that `take_back` can undo a part of it.
 @derive(Copy)
-pub struct Memory { pub used: i32, pub room: i32, pub k: Arr, pub v: Arr, pub hk: Arr, pub hv: Arr, pub ha: Arr, pub hm: Arr }
+pub struct Memory { pub open: bool, pub used: i32, pub room: i32, pub k: Arr, pub v: Arr, pub hk: Arr, pub hv: Arr, pub ha: Arr, pub hm: Arr }
 
 pub fn Memory.new() -> Memory needs { Mlx } {
     let e = zeros([0, 8, 128], BF16)
     let kv = zeros([3, 1024], BF16)
     let x = zeros([3, 2304], F32)
-    Memory { used: 0, room: 0, k: e.keep(), v: e.keep(), hk: kv.keep(), hv: kv.keep(), ha: zeros([3, 2304], BF16).keep(), hm: x.keep() }
+    Memory { open: false, used: 0, room: 0, k: e.keep(), v: e.keep(), hk: kv.keep(), hv: kv.keep(), ha: zeros([3, 2304], BF16).keep(), hm: x.keep() }
 }
 
 /// The same with handles that `mlx_release` does not free.
 pub fn Memory.kept(m: Memory) -> Memory needs { Mlx } {
-    Memory { used: m.used, room: m.room, k: m.k.keep(), v: m.v.keep(), hk: m.hk.keep(), hv: m.hv.keep(), ha: m.ha.keep(), hm: m.hm.keep() }
+    Memory { open: m.open, used: m.used, room: m.room, k: m.k.keep(), v: m.v.keep(), hk: m.hk.keep(), hv: m.hv.keep(), ha: m.ha.keep(), hm: m.hm.keep() }
+}
+
+/// What the next step needs of the inputs `all` of a convolution, which are 3 old rows and those of the step.
+pub fn Memory.rest(m: Memory, all: Arr, t: i32, cols: i32) -> Arr needs { Mlx } { if m.open { all } else { all.slice([t, 0, t + 3, cols]) } }
+/// Undoes all but the first `kept` tokens of the last step, which had `t` and was open. The next step writes over their keys and values.
+pub fn Memory.take_back(mut m: Memory, t: i32, kept: i32) needs { Mlx } {
+    m.open = false
+    m.used -= t - kept
+    m.hk = m.hk.slice([kept, 0, kept + 3, 1024])
+    m.hv = m.hv.slice([kept, 0, kept + 3, 1024])
+    m.ha = m.ha.slice([kept, 0, kept + 3, 2304])
+    m.hm = m.hm.slice([kept, 0, kept + 3, 2304])
 }
 
 /// Rows of free room in new buffers for keys and values.
@@ -98,7 +110,7 @@ priv fn Memory.copied(m: Memory, n: i32, used: i32) -> Memory needs { Mlx } {
     let to = [m.used, 8, 128]
     let size = [n + 1, 8, 128]
     Memory {
-        used, room: m.room,
+        open: false, used, room: m.room,
         k: own_rows(m.k, from, to, size, BF16), v: own_rows(m.v, from, to, size, BF16),
         hk: own_rows(m.hk, [0, 0], [3, 1024], [4, 1024], BF16), hv: own_rows(m.hv, [0, 0], [3, 1024], [4, 1024], BF16),
         ha: own_rows(m.ha, [0, 0], [3, 2304], [4, 2304], BF16), hm: own_rows(m.hm, [0, 0], [3, 2304], [4, 2304], F32),
@@ -285,10 +297,10 @@ priv const MERGE: str = r#"
 "#
 
 /// The sum over a position and the 3 before it plus the input itself, times 5^-0.5. `old` has the 3 rows before the step, and `taps` is
-/// [2304, 4], the oldest first. Returns the result and the rows for the next step.
+/// [2304, 4], the oldest first. Returns the result, and `old` with `x`.
 pub fn convolve(x: Arr, old: Arr, taps: Arr, t: i32) -> (Arr, Arr) needs { Mlx } {
     let all = concat([old, x], 0)
-    (kernel("convolve", "", CONVOLVE, [all, taps], [t, 2304], [2304, t, 64]), all.slice([t, 0, t + 3, 2304]))
+    (kernel("convolve", "", CONVOLVE, [all, taps], [t, 2304], [2304, t, 64]), all)
 }
 
 priv fn full_as(full: bool) -> str { if full { "#define FULL 1\n" } else { "#define FULL 0\n" } }
@@ -302,7 +314,7 @@ pub fn reach(full: bool, all: Arr, scale: Arr, at: Arr, t: i32) -> Arr needs { M
     kernel("reach_$full", "${full_as(full)}$TAU", REACH, [all, scale, at], [24 * t, 16], [24 * t, 1, 64])
 }
 
-/// Keys or values [T, 8, 128] from the inputs `x`, and the rows for the next step.
+/// Keys or values [T, 8, 128] from the inputs `x`, and the inputs of their convolution.
 priv fn Attn.keys(a: Attn, value: bool, x: Arr, old: Arr, t: i32) -> (Arr, Arr) needs { Mlx } {
     let w = if value { a.v } else { a.k }
     let all = concat([old, if t <= FEW { few_product(x, w, 1, t, 2304, 1024, true) } else { x.project(w) }], 0)
@@ -312,7 +324,7 @@ priv fn Attn.keys(a: Attn, value: bool, x: Arr, old: Arr, t: i32) -> (Arr, Arr) 
         inputs.push(if t <= FEW { few_product(x, d, 1, t, 2304, 32, false) } else { x.matmul(d) })
     }
     let head = "${full_as(a.full)}#define VALUE ${if value { 1u64 } else { 0u64 }}\n"
-    (kernel_half("keys_${a.full}_$value", head, KEYS, inputs, [t, 8, 128], [32, 8 * t, 32]), all.slice([t, 0, t + 3, 1024]))
+    (kernel_half("keys_${a.full}_$value", head, KEYS, inputs, [t, 8, 128], [32, 8 * t, 32]), all)
 }
 
 /// The output of the heads [T, 3072] for the inputs of q, k, and v.
@@ -324,8 +336,8 @@ pub fn attention(a: Attn, xin: [Arr], mut m: Memory, pos: u64, t: i32) -> Arr ne
     let bias = if t <= FEW { few_product(rel, a.rel, 1, 24 * t, 16, 1024, false) } else { rel.matmul(a.rel) }
     let k = a.keys(false, xin[1], m.hk, t)
     let v = a.keys(true, xin[2], m.hv, t)
-    m.hk = k.1
-    m.hv = v.1
+    m.hk = m.rest(k.1, t, 1024)
+    m.hv = m.rest(v.1, t, 1024)
     m.add(k.0, v.0, a.full, t)
     let past = if a.full { pos.to_i32() } else { std.num.min(pos.to_i32(), 1023i32) }
     let n = past + t

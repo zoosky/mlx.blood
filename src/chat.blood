@@ -131,8 +131,8 @@ priv fn interrupted(w: Option<std.sys.SignalWatcher>) -> bool needs { std.sys.Si
 /// How an answer ended, and the tokens that the caches do not have yet.
 priv struct Reply { wait: Vec<u32>, said: bool, ended: bool, stopped: bool }
 
-/// Reads `ids`, in which the question begins at token `question`, and writes the answer with its times.
-priv fn respond(m: Model, mut s: Stream, tok: Tokenizer, ids: [u32], question: u64, limit: u64, mut by: Sampler, w: Option<std.sys.SignalWatcher>) -> Reply needs { Mlx, std.sys.Fs, std.sys.Stdio, std.sys.Signals } fails { MlxError } {
+/// Reads `ids`, in which the question begins at token `question`, and writes the answer with its times. `guess` has the conversation before.
+priv fn respond(m: Model, mut s: Stream, tok: Tokenizer, ids: [u32], question: u64, limit: u64, mut by: Sampler, mut guess: Guesser, w: Option<std.sys.SignalWatcher>) -> Reply needs { Mlx, std.sys.Fs, std.sys.Stdio, std.sys.Signals } fails { MlxError } {
     let dim = std.sys.Stdio.is_tty(2)
     let answer = Answer.new(tok)?
     let t0 = std.perf.now_ns()
@@ -146,28 +146,42 @@ priv fn respond(m: Model, mut s: Stream, tok: Tokenizer, ids: [u32], question: u
             return Reply { wait: cut_question(ids, question, at), said: false, ended: false, stopped: true }
         }
     }
+    for id in ids { guess.push(id) }
     let next = ids[at..ids.len()].to_vec()
+    let rounds: u64 = 0
     let made: u64 = 0
     let said = false
     let ended = false
     let stopped = false
     while made < limit && !ended && !stopped {
-        let id = pick_next(m, mut s, next, mut by)?
-        if made == 0 { t1 = std.perf.now_ns() }
-        made += 1
-        next = [id]
-        let before = answer.part
-        let piece = answer.take(tok, id)
-        if piece != "" {
-            if before == Part.Text { show(piece)? } else if before == Part.Aside { aside(piece, dim) }
+        let drawn: Vec<u32> = []
+        if made == 0 {
+            drawn.push(pick_next(m, mut s, next, mut by)?)
+            t1 = std.perf.now_ns()
+        } else {
+            for id in guess.next(limit - made - 1, tok.first_special, answer.stop) { next.push(id) }
+            let (out, row) = attempt(m, mut s, next, mut by)?
+            row.free()
+            drawn = out
         }
-        if id >= tok.first_special {
-            if before == Part.Aside { note("\n\n") }
-            if before == Part.Text { show("\n")? }
-            if answer.part == Part.Aside { aside("Thinking: ", dim) }
-            if answer.part == Part.Text { said = true }
+        rounds += 1
+        made += drawn.len()
+        next = [drawn[drawn.len() - 1]]
+        for id in drawn {
+            guess.push(id)
+            let before = answer.part
+            let piece = answer.take(tok, id)
+            if piece != "" {
+                if before == Part.Text { show(piece)? } else if before == Part.Aside { aside(piece, dim) }
+            }
+            if id >= tok.first_special {
+                if before == Part.Aside { note("\n\n") }
+                if before == Part.Text { show("\n")? }
+                if answer.part == Part.Aside { aside("Thinking: ", dim) }
+                if answer.part == Part.Text { said = true }
+            }
+            ended = id == answer.stop
         }
-        ended = id == answer.stop
         stopped = interrupted(w)? && !ended
     }
     let t2 = std.perf.now_ns()
@@ -175,7 +189,7 @@ priv fn respond(m: Model, mut s: Stream, tok: Tokenizer, ids: [u32], question: u
         let left = answer.finish()
         if answer.part == Part.Text { show("$left\n")? } else if answer.part == Part.Aside { note("$left\n\n") }
     }
-    let speed = if made > 1 { ", then ${tenth((made - 1).to_f64() * 1000.0f64 / ms(t1, t2))} tokens per second" } else { "" }
+    let speed = if made > 1 { ", then ${tenth((made - 1).to_f64() * 1000.0f64 / ms(t1, t2))} tokens per second in $rounds steps" } else { "" }
     note("[question ${ids.len()} tokens, first token after ${tenth(ms(t0, t1) / 1000.0f64)} s, answer $made tokens$speed]\n")
     if stopped { note("[stopped]\n") }
     for x in answer.closing(ended) { next.push(x) }
@@ -286,7 +300,7 @@ priv fn next_question(mut l: Lines, w: Option<std.sys.SignalWatcher>) -> Option<
 }
 
 /// Answers every question, a line of stdin or a text of the editor, with the questions and answers before it in the caches.
-priv fn converse(m: Model, tok: Tokenizer, start: Vec<u32>, limit: u64, mut by: Sampler, w: Option<std.sys.SignalWatcher>, editing: Option<std.sys.TtyMode>) needs { Mlx, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Signals, std.sys.Poll, std.sys.Tty } fails { MlxError } {
+priv fn converse(m: Model, tok: Tokenizer, start: Vec<u32>, limit: u64, mut by: Sampler, mut guess: Guesser, w: Option<std.sys.SignalWatcher>, editing: Option<std.sys.TtyMode>) needs { Mlx, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Signals, std.sys.Poll, std.sys.Tty } fails { MlxError } {
     let s = Stream.new()
     let editor = Editor.new()
     let wait = start.clone()
@@ -303,7 +317,7 @@ priv fn converse(m: Model, tok: Tokenizer, start: Vec<u32>, limit: u64, mut by: 
         }
         let wanted = if limit == 0 { ANSWER } else { limit }
         let most = std.num.min(wanted, ROOM - used)
-        let r = respond(m, mut s, tok, ids, wait.len(), most, mut by, w)?
+        let r = respond(m, mut s, tok, ids, wait.len(), most, mut by, mut guess, w)?
         if !r.ended && !r.stopped { note(if most < wanted { "[cut off, the conversation is full with $ROOM tokens]\n" } else { "[cut off at the limit of $most tokens, see -n]\n" }) }
         wait = r.wait
         note("\n")
@@ -311,6 +325,14 @@ priv fn converse(m: Model, tok: Tokenizer, start: Vec<u32>, limit: u64, mut by: 
     if w is .Some(_) { note("\n") }
 }
 
+/// Whether to guess tokens, from the name of the way.
+pub fn drafting(name: str) -> bool fails { MlxError } {
+    match name {
+        "none" => false
+        "copy" => true
+        _ => fail MlxError { message: "--draft must be none or copy" }
+    }
+}
 priv fn decimal(text: str) -> f32 fails { MlxError } {
     try { std.num.parse_f32(text)? } catch { std.Malformed { .. } => fail MlxError { message: "$text is not a number" } }
 }
@@ -330,6 +352,7 @@ pub fn chat(args: [str]) needs { Mlx, std.sys.Env, std.sys.Fs, std.sys.Process, 
     let temp = TEMP
     let top_p = 1.0f32
     let seed: Option<u64> = .None
+    let guess = Guesser.new(true)
     let many = args.len() == 1 || is_option(args[1])
     let i: u64 = if many { 1 } else { 2 }
     while i < args.len() {
@@ -351,8 +374,9 @@ pub fn chat(args: [str]) needs { Mlx, std.sys.Env, std.sys.Fs, std.sys.Process, 
                 top_p = decimal(value)?
                 if !(top_p > 0.0f32 && top_p <= 1.0f32) { fail MlxError { message: "--top-p must be above 0 and at most 1" } }
             }
+            "--draft" => { guess = Guesser.new(drafting(value)?) }
             "--seed" => { seed = .Some(number(value)?) }
-            _ => fail MlxError { message: "unknown option ${args[i]}, use -n N, --system TEXT, --effort NAME, --temp T, --top-p P, or --seed N" }
+            _ => fail MlxError { message: "unknown option ${args[i]}, use -n N, --system TEXT, --effort NAME, --temp T, --top-p P, --seed N, or --draft none|copy" }
         }
         i += 2
     }
@@ -380,11 +404,11 @@ pub fn chat(args: [str]) needs { Mlx, std.sys.Env, std.sys.Fs, std.sys.Process, 
                 cook(mode)
             }
         }
-        return converse(m, tok, start, limit, mut by, w, was)?
+        return converse(m, tok, start, limit, mut by, mut guess, w, was)?
     }
     if limit == 0 { limit = std.num.min(ANSWER, ROOM - ids.len()) }
     let s = Stream.new()
-    let r = respond(m, mut s, tok, ids, start.len(), limit, mut by, w)?
+    let r = respond(m, mut s, tok, ids, start.len(), limit, mut by, mut guess, w)?
     if !r.ended && !r.said { fail MlxError { message: "the limit of $limit tokens came before the answer, see -n" } }
     if !r.ended { note("[cut off at the limit of $limit tokens, see -n]\n") }
 }
