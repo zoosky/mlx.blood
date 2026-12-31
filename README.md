@@ -100,6 +100,10 @@ Run `cd specs && accent serve` and open <https://127.0.0.1:4431>. `accent valida
 - About 45 tokens per second on an M3 Ultra, against 42 to 69 in Ollama. After a prompt of 5,000 tokens it is 41, after 32,000 it is 33, and after 128,000 it is 18. A short prompt is read at about 1,000 tokens per second.
 - Compared with the reference up to 20,480 tokens. Beyond that, one question about a text of 128,000 tokens was answered correctly.
 
+## License
+
+MIT, see [LICENSE](LICENSE). Parts are adapted from llama.blood, also under MIT, see [THIRD_PARTY.md](THIRD_PARTY.md).
+
 ---
 
 The specs are made with [Accent CMS](https://accentcms.dev).
