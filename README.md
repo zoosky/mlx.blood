@@ -39,11 +39,23 @@ The answer goes to stdout as it is made. The model thinks first, and that goes t
 | `--temp T` | How freely tokens are drawn. 1 if not given, as the makers of the model set it. 0 always takes the most likely token |
 | `--top-p P` | Draws only from the most likely tokens that together reach the probability P. 1 if not given, which is all tokens |
 | `--seed N` | Gives the same answer again. Without it, the seed is random and shown before the answer |
-| `--draft none` | Does not guess tokens. Otherwise the program guesses the next tokens from the text so far and checks them in one step. That changes the speed, and not the answer |
+| `--draft WAY` | How the program guesses the next tokens, which it then checks in one step. That changes the speed, and not the answer. `copy` (the default) copies from the text so far, `none` does not guess, and a folder is that of the drafter, see below |
 
 In a conversation, the model sees the questions and answers before. Enter sends a question, Ctrl-C stops an answer, and Ctrl-D ends the conversation. A question can have many lines: a pasted text stays one question, and Alt-Enter or Ctrl-J begins a new line, as does Shift-Enter in terminals that tell it from Enter. The arrows, Home, End, Ctrl-A, E, K, U, and W work as in a shell. From a pipe, every line is a question.
 
 A question, its answer, and what came before have at most 128,000 tokens together. Reading that many takes over 9 minutes, and 32,000 take 47 seconds. All commands are listed at the top of `src/main.blood`.
+
+### Faster with a drafter
+
+[DFlash2](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) is a small model that guesses what Inkling 2 Mini will write. It takes 990 MB, and is not part of this repository.
+
+```sh
+hf download incoai/Inkling-2-Mini-DFlash2            # shows the folder, D below
+./mlx-blood chat $M --draft $D
+./mlx-blood-server $M --draft $D
+```
+
+On an M3 Ultra, the answers of a coding agent came at 85 tokens per second instead of 39, and prose at 59 instead of 43. The answers were the same.
 
 ## Server
 
@@ -59,7 +71,7 @@ It has the chat interface of OpenAI, whole and streamed, for programs on this Ma
 | --- | --- |
 | `--port N` | 8090 if not given |
 | `--effort NAME` | How much the model thinks when a request has no `reasoning_effort`. `none` if not given |
-| `--draft none` | Does not guess tokens, see above |
+| `--draft WAY` | How it guesses tokens, see above |
 | `--cache GB` | The most memory for conversations, so that they need not be read again. 8 if not given |
 
 The thinking comes in `reasoning_content`. Tools work, with `tool_choice` as `auto` or `none`. What would change the answer and is not supported, such as `n`, `response_format`, or a forced call, gets an error. Unknown fields are ignored. The coding agent OpenCode works with it, see [F010](specs/content/features/f010-coding-agent.md) for its settings. It takes as much memory as `mlx-blood`, and the conversations. A single long one can go above the limit of `--cache`. Do not run both next to other large models.
@@ -79,6 +91,8 @@ The thinking comes in `reasoning_content`. Tools work, with `tool_choice` as `au
 | `src/chat.blood` | The chat format and the command `chat` |
 | `src/editor.blood` | The editor for the questions on a terminal |
 | `src/sampler.blood` | Draws the next token |
+| `src/guesser.blood` | Guesses the next tokens from the text so far |
+| `src/draft.blood` | Guesses the next tokens with the drafter DFlash2 |
 | `src/request.blood` | The messages and tools of a request in the format of OpenAI, as tokens |
 | `src/session.blood` | Saved points in a conversation, to go on from |
 | `src/shelf.blood` | Several conversations in memory, and which one a request goes to |
@@ -99,7 +113,7 @@ Run `cd specs && accent serve` and open <https://127.0.0.1:4431>. `accent valida
 
 - Compared with the `transformers` implementation, the logits differ no more than that implementation differs from itself when its input is disturbed slightly. This was measured without the quantization of the expert inputs, which `transformers` does not have.
 - With that quantization, which is the default here, 2 of 5 prompts give the same 32 tokens as Ollama. The others part at close choices, where rounding decides.
-- About 45 tokens per second on an M3 Ultra, against 42 to 69 in Ollama. After a prompt of 5,000 tokens it is 41, after 32,000 it is 33, and after 128,000 it is 18. A short prompt is read at about 1,000 tokens per second.
+- About 45 tokens per second on an M3 Ultra without guesses, against 42 to 69 in Ollama. After a prompt of 5,000 tokens it is 41, after 32,000 it is 33, and after 128,000 it is 18. A short prompt is read at about 1,000 tokens per second.
 - Compared with the reference up to 20,480 tokens. Beyond that, one question about a text of 128,000 tokens was answered correctly.
 
 ## License

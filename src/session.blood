@@ -117,6 +117,11 @@ pub fn Session.read(mut c: Session, m: Model, ids: [u32]) needs { Mlx, std.sys.F
     for id in ids { c.ids.push(id) }
 }
 
+/// Guesses of the tokens after `last`, see `guesses`.
+pub fn Session.guesses(c: Session, m: Model, text: Guesser, by: Sampler, last: u32, most: u64, special: u32, stop: u32) -> Vec<u32> needs { Mlx } fails { MlxError } {
+    guesses(m, c.s, text, by, last, most, special, stop)?
+}
+
 /// Goes on with the token that was drawn last and guesses of those after it, and returns the tokens after it, see `attempt`.
 pub fn Session.attempt(mut c: Session, m: Model, ids: [u32], mut by: Sampler) -> Vec<u32> needs { Mlx, std.sys.Fs } fails { MlxError } {
     let (out, row) = attempt(m, mut c.s, ids, mut by)?

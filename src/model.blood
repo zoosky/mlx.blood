@@ -1,11 +1,11 @@
-/// Inkling 2 Mini as array operations: the text model, one stream, no drafter. It follows the kernels in
+/// Inkling 2 Mini as array operations: the text model, one stream. It follows the kernels in
 /// llama.blood/src/kernels/cuda/inkling and rounds to bfloat16 in the same places. T is the number of tokens of a step.
 namespace mlx
 
 pub const VISITS: u64 = 48
 priv const LAYERS: u64 = 24
-priv const D: i32 = 2304
-priv const VOCAB: i32 = 200058
+pub const D: i32 = 2304
+pub const VOCAB: i32 = 200058
 
 /// Weights are transposed, so that a product is x * W.
 priv struct Layer {
@@ -29,6 +29,8 @@ pub struct Model {
     out_query: Arr
     head: Arr
     layers: Vec<Layer>
+    /// Without one, guesses come only from the text so far.
+    pub draft: Option<Drafter>
 }
 
 pub struct Stream {
@@ -37,12 +39,16 @@ pub struct Stream {
     /// transformers does so, and a comparison with it needs the same.
     pub plain: bool
     mem: Vec<Memory>
+    /// What the drafter needs of the tokens so far, if there is one.
+    context: Option<Context>
+    /// The states of the tokens of an open step, until it is known which of them stay.
+    taps: Option<Arr>
     /// With `tracing`, a step adds the arrays that a reference can be compared with. They go away with the next step.
     pub tracing: bool
     pub trace: Vec<(str, Arr)>
 }
 
-priv fn Weights.rows(w: Weights, name: str) -> Arr needs { Mlx, std.sys.Fs } fails { MlxError } {
+pub fn Weights.rows(w: Weights, name: str) -> Arr needs { Mlx, std.sys.Fs } fails { MlxError } {
     let mark = mlx_mark()
     let raw = w.load(name)?
     let a = raw.to(F32).keep()
@@ -62,7 +68,7 @@ priv fn Weights.dense(w: Weights, name: str) -> Arr needs { Mlx, std.sys.Fs } fa
     a
 }
 /// The same as bfloat16, which the file has. MLX reads such a view by rows of the file, which is its fast way.
-priv fn Weights.half(w: Weights, names: [str]) -> Arr needs { Mlx, std.sys.Fs } fails { MlxError } {
+pub fn Weights.half(w: Weights, names: [str]) -> Arr needs { Mlx, std.sys.Fs } fails { MlxError } {
     let mark = mlx_mark()
     let raw: Vec<Arr> = []
     for name in names { raw.push(w.load(name)?) }
@@ -187,7 +193,7 @@ pub fn Model.open(w: Weights) -> Model needs { Mlx, std.sys.Fs } fails { MlxErro
         norm: w.rows("model.llm.norm.weight")?,
         out_query: w.rows("model.llm.attn_res.output_query")?,
         head: w.load("model.llm.unembed.weight")?,
-        layers,
+        layers, draft: .None,
     }
 }
 
@@ -198,7 +204,7 @@ pub fn Stream.new() -> Stream needs { Mlx } {
         mem.push(Memory.new())
     }
     mlx_release(mark)
-    Stream { pos: 0, plain: false, mem, tracing: false, trace: [] }
+    Stream { pos: 0, plain: false, mem, context: .None, taps: .None, tracing: false, trace: [] }
 }
 
 /// The numbers that the experts of a visit get for the inputs x, with the scale of the row put back.
@@ -222,17 +228,38 @@ pub fn Model.alone(m: Model, v: u64, xin: [Arr], min: Arr, t: i32, plain: bool) 
     (wo, experts(l.moe, min, t, plain))
 }
 
-/// 30 tanh(x * W / 30) in f32, from the weights as the file has them: bfloat16, a row for every token. One SIMD group has a token.
+/// x * W in f32, from the weights as the file has them: bfloat16, a row for every token. One SIMD group reads the rows of 4 tokens once for all
+/// rows of x, of which there are at most FEW. With `cap` it gives 30 tanh(x * W / 30).
 priv const LOGIT: str = r#"
-    uint token = thread_position_in_grid.y % tokens, row = thread_position_in_grid.y / tokens, col = thread_position_in_grid.x * 72;
-    const device auto *w = in1 + size_t(token) * 2304 + col;
-    const device float *x = in0 + size_t(row) * 2304 + col;
-    float4 sum = 0;
-    for (uint k = 0; k < 72; k += 4) sum = fma(float4(w[k], w[k + 1], w[k + 2], w[k + 3]), float4(x[k], x[k + 1], x[k + 2], x[k + 3]), sum);
-    out[size_t(row) * tokens + token] = 30.0f * metal::precise::tanh(simd_sum(sum.x + sum.y + sum.z + sum.w) * (1.0f / 30.0f));
+    uint first = thread_position_in_grid.y * C, lane = thread_position_in_grid.x;
+    const device auto *w = in1 + size_t(first) * 2304 + lane;
+    const device auto *x = in0 + lane;
+    float sum[C][T];
+    for (uint c = 0; c < C; c++) for (uint r = 0; r < T; r++) sum[c][r] = 0;
+    for (uint k = 0; k < 2304; k += 32) {
+        float a[C], b[T];
+        for (uint c = 0; c < C; c++) a[c] = w[c * 2304 + k];
+        for (uint r = 0; r < T; r++) b[r] = x[r * 2304 + k];
+        for (uint c = 0; c < C; c++) for (uint r = 0; r < T; r++) sum[c][r] = fma(a[c], b[r], sum[c][r]);
+    }
+    for (uint c = 0; c < C; c++) for (uint r = 0; r < T; r++) {
+        float all = simd_sum(sum[c][r]);
+        if (lane == 0 && first + c < tokens) out[size_t(r) * tokens + first + c] = CAP ? 30.0f * metal::precise::tanh(all * (1.0f / 30.0f)) : all;
+    }
 "#
+pub fn products(x: Arr, head: Arr, t: i32, cap: bool) -> Arr needs { Mlx } {
+    kernel("logits_${t}_$cap", "constant constexpr uint tokens = $VOCAB, T = $t, C = 4; constant constexpr bool CAP = $cap;\n", LOGIT, [x, head], [t, VOCAB], [32, (VOCAB + 3) / 4, 32])
+}
 priv fn logits(x: Arr, head: Arr, t: i32) -> Arr needs { Mlx } {
-    kernel("logits", "constant constexpr uint tokens = $VOCAB;\n", LOGIT, [x, head], [t, VOCAB], [32, t * VOCAB, 32])
+    if t <= FEW { return products(x, head, t, true) }
+    let parts: Vec<Arr> = []
+    let at: i32 = 0
+    while at < t {
+        let n = std.num.min(FEW, t - at)
+        parts.push(products(x.slice([at, 0, at + n, D]), head, n, true))
+        at += n
+    }
+    concat(parts, 0)
 }
 
 /// Runs the tokens as one step and returns the logits of the last one, or of all of them.
@@ -248,6 +275,7 @@ pub fn Model.step(m: Model, mut s: Stream, ids: [u32], all: bool) -> Arr needs {
     let first_in = rms_norm(base, m.layers[0].norms[0], t)
     let xin: Vec<Arr> = [first_in, first_in, first_in]
     let hidden = base
+    let taps: Vec<Arr> = []
     s.trace.clear()
     for v in 0u64..VISITS {
         let l = m.layers.get_view(visit_layer(v)) ?? fail MlxError { message: "no layer for visit $v" }
@@ -272,7 +300,9 @@ pub fn Model.step(m: Model, mut s: Stream, ids: [u32], all: bool) -> Arr needs {
         if t > 16 { mem.own_taps() }
         s.mem[v] = mem
         let _old = stack.pop() ?? base
-        stack.push(run.add(cm.0).rounded())
+        let done = run.add(cm.0).rounded()
+        stack.push(done)
+        if m.draft is .Some(_) && (v == 4 || v == 22 || v == 40) { taps.push(done) }
         s.note(v, "wo", wo)
         s.note(v, "aout", aout)
         s.note(v, "min", min)
@@ -306,12 +336,26 @@ pub fn Model.step(m: Model, mut s: Stream, ids: [u32], all: bool) -> Arr needs {
         for a in stack { live.push(a) }
         for a in bank { live.push(a) }
         for a in xin { live.push(a) }
+        for a in taps { live.push(a) }
         for x in s.trace { live.push(x.1) }
         live.push(start)
         live.push(base)
         mlx_sweep(mark, live)
     }
     s.note(48, "hidden", hidden)
+    if m.draft is .Some(d) {
+        taps.push(hidden)
+        let states = concat(taps, 1).to(BF16)
+        if s.mem[0].open {
+            s.taps = .Some(states)
+            // The caller frees the handles from before the step.
+            s.keep_context()
+        } else {
+            let c = s.context ?? Context.new(s.pos)
+            d.read(mut c, states, s.pos, t)
+            s.context = .Some(c)
+        }
+    }
     s.pos += ids.len()
     let from = if all { hidden } else { hidden.slice([t - 1, 0, t, D]) }
     logits(from, m.head, if all { t } else { 1 })
@@ -323,19 +367,27 @@ pub fn Stream.settle(mut s: Stream, with: [Arr]) needs { Mlx } fails { MlxError 
     let list: Vec<Arr> = [a for a in with]
     for x in s.mem { for a in [x.k, x.v, x.hk, x.hv, x.ha, x.hm] { list.push(a) } }
     for x in s.trace { list.push(x.1) }
+    if s.context is .Some(c) { list.push(c.rows) }
+    if s.taps is .Some(a) { list.push(a) }
     eval(list)?
     for v in 0u64..VISITS { s.mem[v] = s.mem[v].kept() }
+    // An open step has kept it already, and a handle that is kept twice would never be freed.
+    if !s.mem[0].open { s.keep_context() }
+    if s.taps is .Some(a) { s.taps = .Some(a.keep()) }
 }
+priv fn Stream.keep_context(mut s: Stream) needs { Mlx } { if s.context is .Some(c) { s.context = .Some(Context { rows: c.rows.keep(), used: c.used, first: c.first }) } }
 /// The caches of a stream, for the caller to free, for instance those before a step.
 pub fn Stream.held(s: Stream) -> Vec<Arr> {
     let out: Vec<Arr> = []
     for x in s.mem { for a in [x.k, x.v, x.hk, x.hv, x.ha, x.hm] { out.push(a) } }
+    if s.context is .Some(c) { out.push(c.rows) }
+    if s.taps is .Some(a) { out.push(a) }
     out
 }
 
 /// The bytes of its buffers.
 pub fn Stream.bytes(s: Stream) -> u64 {
-    let n: u64 = 0
+    let n = if s.context is .Some(_) { CONTEXT } else { 0u64 }
     for x in s.mem { n += x.bytes() }
     n
 }
@@ -351,7 +403,7 @@ pub fn Point.bytes(p: Point) -> u64 {
 /// A copy that shares nothing with the stream. Both can go on.
 pub fn Stream.twin(s: Stream) -> Stream needs { Mlx } fails { MlxError } {
     let mark = mlx_mark()
-    let t = Stream { pos: s.pos, plain: s.plain, mem: [s.mem[v].twin(visit_layer(v) % 6 == 5) for v in 0u64..VISITS], tracing: false, trace: [] }
+    let t = Stream { pos: s.pos, plain: s.plain, mem: [s.mem[v].twin(visit_layer(v) % 6 == 5) for v in 0u64..VISITS], context: if s.context is .Some(c) { .Some(c.twin()) } else { .None }, taps: .None, tracing: false, trace: [] }
     t.settle([])?
     mlx_release(mark)
     t
@@ -378,22 +430,36 @@ pub fn Stream.back(mut s: Stream, p: Point) needs { Mlx } fails { MlxError } {
         m.back(p.mem[v], visit_layer(v) % 6 == 5)
         s.mem[v] = m.kept()
     }
+    if s.context is .Some(c) {
+        let x = c
+        x.back(p.pos)
+        s.context = .Some(x)
+    }
+    s.keep_context()
     for a in old { a.free() }
     mlx_release(mark)
     s.pos = p.pos
 }
-/// Undoes all but the first `kept` tokens of the last step, which had `t`.
-priv fn Stream.take_back(mut s: Stream, t: u64, kept: u64) needs { Mlx } {
+/// Undoes all but the first `kept` tokens of the last step, which had `t`. The drafter reads those.
+priv fn Stream.take_back(mut s: Stream, m: Model, t: u64, kept: u64) needs { Mlx } {
     let mark = mlx_mark()
     let old = s.held()
     for v in 0u64..VISITS {
-        let m = s.mem[v]
-        m.take_back(t.to_i32(), kept.to_i32())
-        s.mem[v] = m.kept()
+        let x = s.mem[v]
+        x.take_back(t.to_i32(), kept.to_i32())
+        s.mem[v] = x.kept()
     }
+    s.pos -= t - kept
+    if m.draft is .Some(d) { if s.taps is .Some(a) {
+        let from = s.pos - kept
+        let c = s.context ?? Context.new(from)
+        d.read(mut c, a.slice([0, 0, kept.to_i32(), TAPS]), from, kept.to_i32())
+        s.context = .Some(c)
+    } }
+    s.taps = .None
+    s.keep_context()
     for a in old { a.free() }
     mlx_release(mark)
-    s.pos -= t - kept
 }
 
 /// Runs a token and guesses of those after it, at most FEW together, and draws the token after each of them, up to the first that is not as
@@ -403,18 +469,42 @@ pub fn attempt(m: Model, mut s: Stream, ids: [u32], mut by: Sampler) -> (Vec<u32
     if ids.is_empty() || ids.len() > FEW.to_u64() { fail MlxError { message: "${ids.len()} tokens in a step with guesses" } }
     for v in 0u64..VISITS { s.mem[v].open = true }
     let logits = advance(m, mut s, ids, true, "")?
-    let out: Vec<u32> = []
     let mark = mlx_mark()
-    let row = logits
-    while out.is_empty() || (out.len() < ids.len() && out[out.len() - 1] == ids[out.len()]) {
-        let i = out.len().to_i32()
-        row = logits.slice([i, 0, i + 1, VOCAB])
-        out.push(by.next(row)?)
-    }
-    let kept = row.keep()
+    let drawn = by.draws(logits, ids.len(), VOCAB).words(ids.len())?
+    let n: u64 = 1
+    while n < ids.len() && drawn[n - 1] == ids[n] { n += 1 }
+    by.skip(n)
+    let i = n.to_i32()
+    let kept = logits.slice([i - 1, 0, i, VOCAB]).keep()
     logits.free()
     mlx_release(mark)
-    s.take_back(ids.len(), out.len())
-    (out, kept)
+    s.take_back(m, ids.len(), n)
+    (drawn[0..n].to_vec(), kept)
+}
+
+/// Equal tokens before a place in the text that make copying from there better than the drafter.
+priv const COPY: u64 = 10
+
+/// Guesses of the tokens after `last`, which the model has not read: at most `most`, none of them `stop`, and only the last one `special` or more.
+pub fn guesses(m: Model, s: Stream, text: Guesser, by: Sampler, last: u32, most: u64, special: u32, stop: u32) -> Vec<u32> needs { Mlx } fails { MlxError } {
+    if m.draft is .Some(d) && s.context is .Some(c) && most > 0 && text.same() < COPY {
+        let mark = mlx_mark()
+        let ids: Vec<u32> = Vec.filled(FEW.to_u64(), MASK)
+        ids[0] = last
+        let base = rms_norm(m.embed.take(Arr.of_u32(ids, [FEW]), 0).to(F32), m.embed_norm, FEW)
+        let all = d.guess(c, base, m.head, last, by)?
+        mlx_release(mark)
+        let out: Vec<u32> = []
+        let sure: Vec<f32> = []
+        for x in all {
+            if x.0 == stop || out.len() == most { break }
+            out.push(x.0)
+            sure.push(x.1)
+            if x.0 >= special { break }
+        }
+        out.truncate(worth(sure))
+        return out
+    }
+    text.next(most, special, stop)
 }
 pub fn Point.free(p: Point) needs { Mlx } { for x in p.mem { for a in [x.k, x.v, x.hk, x.hv, x.ha, x.hm] { a.free() } } }

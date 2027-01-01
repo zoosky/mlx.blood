@@ -1,34 +1,77 @@
-/// Draws the next token by its probability, on the GPU, as `transformers` does: first the temperature, then top-p.
+/// Draws the next token by its probability, on the GPU: first the temperature, then top-p.
+///
+/// Every token gets noise that depends only on the seed, the number of the draw, and the token, and the highest sum of logit and noise wins. That
+/// is an exact draw (Gumbel). A drafter that knows the noise can guess the draw too, see draft.blood. The idea is from llama.blood.
 namespace mlx
 
 /// A `temp` of 0 takes the most likely token. A `top_p` of 1 keeps every token.
-pub struct Sampler { pub temp: f32, pub top_p: f32, rng: std.rand.Rng }
+pub struct Sampler { pub temp: f32, pub top_p: f32, seed: u64, made: u64 }
 
-pub fn Sampler.new(temp: f32, top_p: f32, seed: u64) -> Sampler { Sampler { temp, top_p, rng: std.rand.seeded(seed) } }
+pub fn Sampler.new(temp: f32, top_p: f32, seed: u64) -> Sampler { Sampler { temp, top_p, seed, made: 0 } }
 
-/// A number from 0 up to but not 1, in steps of 2^-23. With finer steps, its product with a total could round up to that total.
-pub fn Sampler.unit(mut s: Sampler) -> f32 { (s.rng.next() >> 41).to_f32() * std.f32.exp2(-23.0f32) }
+priv fn mix64(x: u64) -> u64 {
+    let a = (x ^ (x >> 30)).wrapping_mul(0xBF58476D1CE4E5B9u64)
+    let b = (a ^ (a >> 27)).wrapping_mul(0x94D049BB133111EBu64)
+    b ^ (b >> 31)
+}
+/// The keys of the noise for the next `n` draws, which stay the next ones until `skip`.
+pub fn Sampler.keys(s: Sampler, n: u64) -> Vec<u64> {
+    let first = mix64(s.seed)
+    [mix64(first.wrapping_add((s.made + i + 1).wrapping_mul(0x9E3779B97F4A7C15u64))) for i in 0u64..n]
+}
+pub fn Sampler.skip(mut s: Sampler, n: u64) { s.made += n }
 
-/// The token at the place `u` of the summed probabilities, for every row of `u`, which has one column. `logits` has one row.
-pub fn draw(logits: Arr, temp: f32, top_p: f32, u: Arr) -> Arr needs { Mlx } {
-    let p = logits.scale(1.0f32 / temp).softmax_last()
-    if top_p >= 1.0f32 {
-        let sums = p.cumsum_last()
-        return sums.le(u.mul(sums.max_last())).to(U32).sum_last()
+/// -ln(e) for an e with exponential distribution. The 64 random bits are w * 2^64, and near 0 and 1 all digits of e count.
+pub const GUMBEL: str = r#"
+inline ulong mix64(ulong x) { x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ul; x = (x ^ (x >> 27)) * 0x94D049BB133111EBul; return x ^ (x >> 31); }
+inline float gumbel(ulong key, uint id) {
+    ulong n = mix64(key + (ulong(id) + 1) * 0x9E3779B97F4A7C15ul);
+    float w = (float(n) + 0.5f) * 0x1p-64f;
+    float e = w < 0.01f ? w * (1 + w * (0.5f + w * (1.0f / 3 + w * 0.25f)))
+            : w < 0.5f ? -metal::precise::log(1 - w) : -metal::precise::log((float(~n) + 0.5f) * 0x1p-64f);
+    return -metal::precise::log(e);
+}
+"#
+pub const NOISED: str = r#"
+    uint id = thread_position_in_grid.x, row = thread_position_in_grid.y;
+    size_t cols = threads_per_grid.x;
+    ulong key = ulong(in2[2 * row]) | ulong(in2[2 * row + 1]) << 32;
+    out[row * cols + id] = in0[(ONE ? 0 : row) * cols + id] * in1[0] + gumbel(key, id);
+"#
+pub fn key_array(keys: [u64]) -> Arr needs { Mlx } {
+    let w: Vec<u32> = []
+    for k in keys {
+        w.push((k & 0xFFFFFFFFu64).to_u32())
+        w.push((k >> 32).to_u32())
     }
-    // The most likely tokens, up to and with the one that reaches top_p.
-    let order = p.neg().argsort_last()
-    let sorted = p.take_along(order, -1)
-    let sums = sorted.cumsum_last()
-    let kept = pick(sums.sub(sorted).lt(num(top_p)), sums, num(0.0f32)).max_last()
-    let at = sums.le(u.mul(kept)).to(U32).sum_last()
-    order.reshape([-1]).take(at, 0)
+    Arr.of_u32(w, [keys.len().to_i32(), 2])
 }
 
-pub fn Sampler.next(mut s: Sampler, logits: Arr) -> u32 needs { Mlx } fails { MlxError } {
+/// A token for every key, from the row of `logits` [rows, cols] with its number, or from the only row.
+pub fn draw(logits: Arr, rows: i32, cols: i32, temp: f32, top_p: f32, keys: [u64]) -> Arr needs { Mlx } {
+    let n = keys.len().to_i32()
+    if temp == 0.0f32 { return logits.broadcast([n, cols]).argmax_last() }
+    let one = rows == 1
+    let noisy = kernel("noised_$one", "$GUMBEL\nconstant constexpr bool ONE = $one;\n", NOISED, [logits, Arr.of_f32([1.0f32 / temp], [1]), key_array(keys)], [n, cols], [cols, n, 256])
+    if top_p >= 1.0f32 { return noisy.argmax_last() }
+    // Only the most likely tokens take part, up to and with the one that reaches top_p.
+    let p = logits.scale(1.0f32 / temp).softmax_last()
+    let order = p.neg().argsort_last()
+    let sorted = p.take_along(order, -1)
+    let before = sorted.cumsum_last().sub(sorted)
+    let all = order.broadcast([n, cols])
+    let at = pick(before.lt(num(top_p)), noisy.take_along(all, -1), num(-1e30f32)).argmax_last()
+    all.take_along(at.reshape([n, 1]), -1).reshape([n])
+}
+
+/// The token after each of the `n` rows of logits, if all before it were drawn too. Nothing is computed yet, and nothing used up.
+pub fn Sampler.draws(s: Sampler, logits: Arr, n: u64, cols: i32) -> Arr needs { Mlx } { draw(logits, n.to_i32(), cols, s.temp, s.top_p, s.keys(n)) }
+
+/// The token after one row of logits.
+pub fn Sampler.next(mut s: Sampler, logits: Arr, cols: i32) -> u32 needs { Mlx } fails { MlxError } {
     let mark = mlx_mark()
-    let one = if s.temp == 0.0f32 { logits.argmax_last() } else { draw(logits.reshape([1, -1]), s.temp, s.top_p, Arr.of_f32([s.unit()], [1, 1])) }
-    let id = one.words(1)?[0]
+    let id = s.draws(logits.reshape([1, cols]), 1, cols).words(1)?[0]
     mlx_release(mark)
+    s.skip(1)
     id
 }

@@ -19,7 +19,7 @@ acceptance:
   - text: "The speed stays within 2% of the greedy choice."
     done: true
 file_refs: ["src/sampler.blood", "src/sampler_tests.blood", "src/chat.blood", "src/main.blood"]
-related: ["e001"]
+related: ["e001", "f013"]
 ---
 
 ## Overview
@@ -37,12 +37,14 @@ related: ["e001"]
 
 - **The default is temperature 1 and all tokens.** `generation_config.json` of the model asks for temperature 1 and names no top-p or top-k. So `chat` without options no longer gives the same answer each time.
 - **First the temperature, then top-p**, as in `transformers`. The sampler of llama.blood follows llama.cpp, which has the other order, so it was not used.
-- **The GPU draws.** It adds up the probabilities and finds the place where a random number falls. Only the chosen token is copied to the CPU, as before. It sorts the tokens only for top-p.
-- **The random numbers come from `std.rand` of Blood**, one for each token. Those of MLX could change with an update from Homebrew, and then a seed would give another answer.
+- **The GPU draws.** Since [F013](/features/f013-drafting), every token gets random noise, and the highest sum of logit and noise wins (Gumbel). That gives exactly the same probabilities as the first way, which looked for the place of a random number in the summed probabilities. A drafter that knows the noise can guess the draw. Only the chosen token is copied to the CPU, as before. It sorts the tokens only for top-p.
+- **The noise comes from a function of ours** of the seed, the number of the draw, and the token. The random numbers of MLX could change with an update from Homebrew, and then a seed would give another answer. A seed gives other answers than before F013.
 - **`--temp 0` is the code from before**, not a very small temperature. Other temperatures go from 0.01 to 100.
 - **A random seed is shown** before the answer, on stderr, so that a good answer can be made again. A conversation has one seed for all of its answers.
 
 ## Results
+
+The comparison with `transformers` and the times are of the first way to draw. The unit tests of the probabilities pass with both.
 
 - **Temperature 0.** The answer and the thinking of a question, 259 tokens, are the same as from the program before this change.
 - **Seed.** An answer cut off at 1,200 tokens and a conversation of 3 questions were the same twice. Another seed gave another conversation.

@@ -35,6 +35,9 @@ pub extern service Mlx {
     priv fn mp_dequantize(w: u64, scales: u64, fp8: bool, dtype: u32) -> u64 = "mp_dequantize";
     priv fn mp_gather_qmm(x: u64, w: u64, scales: u64, index: u64, fp8: bool, sorted: bool) -> u64 = "mp_gather_qmm";
     priv fn mp_kernel(name: [u8], header: [u8], source: [u8], inputs: [u64], shape: [i32], grid: [i32], half: bool) -> u64 = "mp_kernel";
+    priv fn mp_norm(x: u64, w: u64, eps: f32) -> u64 = "mp_norm";
+    priv fn mp_rope(x: u64, base: f32, offset: i32) -> u64 = "mp_rope";
+    priv fn mp_attend(q: u64, k: u64, v: u64, scale: f32) -> u64 = "mp_attend";
     priv fn mp_put(a: u64, x: u64, start: i32) -> u64 = "mp_put";
     priv fn mp_eval(v: [u64]) -> i32 = "mp_eval";
     priv fn mp_read(a: u64, mut dst: [u8]) -> i32 = "mp_read";
@@ -161,6 +164,12 @@ pub fn Arr.to(a: Arr, dtype: u32) -> Arr needs { Mlx } { Arr { h: Mlx.mp_astype(
 pub fn Arr.rounded(a: Arr) -> Arr needs { Mlx } { Arr { h: Mlx.mp_rounded(a.h) } }
 /// The product of two arrays of bfloat16 numbers, rounded to a bfloat16 and stored as one. MLX adds up in f32.
 pub fn Arr.project(x: Arr, w: Arr) -> Arr needs { Mlx } { Arr { h: Mlx.mp_project(x.h, w.h) } }
+/// Every row over its root mean square, times `weight`.
+pub fn Arr.norm(x: Arr, weight: Arr, eps: f32) -> Arr needs { Mlx } { Arr { h: Mlx.mp_norm(x.h, weight.h, eps) } }
+/// The rows of the last 2 axes turned by the angles of the positions from `pos` on. Value i goes with the one half a row further.
+pub fn Arr.rope(x: Arr, base: f32, pos: i32) -> Arr needs { Mlx } { Arr { h: Mlx.mp_rope(x.h, base, pos) } }
+/// softmax(q * k^T * scale) * v for [1, heads, rows, n]. Every head of `k` and `v` can serve several of `q`.
+pub fn attend(q: Arr, k: Arr, v: Arr, scale: f32) -> Arr needs { Mlx } { Arr { h: Mlx.mp_attend(q.h, k.h, v.h, scale) } }
 /// `a` with the rows of `x` from row `start` on. It costs no copy of `a` when no other handle holds `a` during the evaluation.
 pub fn Arr.put(a: Arr, x: Arr, start: i32) -> Arr needs { Mlx } { Arr { h: Mlx.mp_put(a.h, x.h, start) } }
 /// Makes `rounded`, `kernel_half`, and the rounding of `project` do nothing, to tell the effect of the rounding from an error.

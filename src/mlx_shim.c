@@ -236,6 +236,17 @@ uint64_t mp_project(uint64_t x, uint64_t w) {
     return put(rc, r);
 }
 
+// The functions of MLX for the drafter. x is [.., t, n]: every row over its root mean square, times w.
+uint64_t mp_norm(uint64_t x, uint64_t w, float eps) { RET(mlx_fast_rms_norm(&r, at(x), at(w), eps, gpu)); }
+// Turns the rows by the angles of the positions from offset on. Value i goes with value i + n / 2.
+uint64_t mp_rope(uint64_t x, float base, int32_t offset) {
+    RET(mlx_fast_rope(&r, at(x), mlx_array_dim(at(x), -1), false, (mlx_optional_float){.value = base, .has_value = true}, 1, offset, mlx_array_empty, gpu));
+}
+// Attention without a mask.
+uint64_t mp_attend(uint64_t q, uint64_t k, uint64_t v, float scale) {
+    RET(mlx_fast_scaled_dot_product_attention(&r, at(q), at(k), at(v), scale, -1, "", mlx_array_empty, mlx_array_empty, false, gpu));
+}
+
 // a with x in place of its rows from start on, in the type of a. MLX writes into the buffer of a if nobody else holds a.
 uint64_t mp_put(uint64_t a, uint64_t x, int32_t start) {
     const int *shape = mlx_array_shape(at(a)), *part = mlx_array_shape(at(x));

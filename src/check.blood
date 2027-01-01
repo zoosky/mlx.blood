@@ -215,7 +215,7 @@ priv fn check_guesses(m: Model, ids: [u32]) needs { Mlx, std.sys.Fs, std.sys.Std
                 let c = Session.new(1)
                 let by = Sampler.new(temp, 0.95f32, 5)
                 let _ = read_on(m, mut c, ids, lead)?
-                let made: Vec<u32> = [by.next(c.logits ?? fail MlxError { message: "a step gave no logits" })?]
+                let made: Vec<u32> = [by.next(c.logits ?? fail MlxError { message: "a step gave no logits" }, VOCAB)?]
                 let round: u64 = 0
                 while made.len() < 60 {
                     let next = [made[made.len() - 1]].to_vec()
@@ -234,6 +234,40 @@ priv fn check_guesses(m: Model, ids: [u32]) needs { Mlx, std.sys.Fs, std.sys.Std
         }
     }
     say("ok     guesses: an answer is the same with right and wrong ones")?
+}
+
+/// The drafter must not change an answer, also after going back and in a copy, and enough of its guesses must be right. With an error in its
+/// formulas, almost none would be.
+priv fn check_drafter(m: Model, ids: [u32]) needs { Mlx, std.sys.Fs, std.sys.Stdio } fails { MlxError } {
+    let text = Guesser.new(false)
+    let before = mlx_active()
+    for temp in [0.0f32, 1.0f32] {
+        let c = Session.new(1)
+        let _ = read_on(m, mut c, ids, [512u64, 512, 270])?
+        c.save()?
+        let start = c.copy_start()?
+        let want: Vec<u32> = []
+        let steps: u64 = 0
+        for way in 0u64..4 {
+            // Without guesses, with them, the same after going back, and in a copy.
+            if way == 3 { c.begin(start)? } else { let _ = c.start(ids[0..1294])? }
+            let by = Sampler.new(temp, 1.0f32, 5)
+            let made: Vec<u32> = [by.next(c.logits ?? fail MlxError { message: "a step gave no logits" }, VOCAB)?]
+            steps = 0
+            while made.len() < 120 {
+                let next = [made[made.len() - 1]].to_vec()
+                if way > 0 { for id in c.guesses(m, text, by, next[0], 119 - made.len(), NO_RANK, NO_RANK)? { next.push(id) } }
+                for id in c.attempt(m, next, mut by)? { made.push(id) }
+                steps += 1
+            }
+            if way == 0 { want = made } else if made != want { fail MlxError { message: "the drafter changes the answer, temperature $temp, way $way" } }
+        }
+        start.free()
+        c.clear()
+        if mlx_active() > before + 50_000_000 { fail MlxError { message: "the answers left ${(mlx_active() - before) / 1_000_000} MB" } }
+        if steps > 60 { fail MlxError { message: "the drafter needs $steps steps for 119 tokens" } }
+        say("ok     drafter: the same answer in $steps steps for 119 tokens, temperature $temp")?
+    }
 }
 
 /// Two conversations that change after every step must give the bytes that each gives alone, and requests must find their own.
@@ -308,7 +342,7 @@ priv fn check_talks(m: Model, ids: [u32]) needs { Mlx, std.sys.Fs, std.sys.Stdio
     let has_now = mlx_active() - std.num.min(before, mlx_active())
     if count > has_now + 30_000_000 || has_now > count + 30_000_000 { fail MlxError { message: "with a beginning the count is ${count / 1_000_000} MB, and MLX has ${has_now / 1_000_000}" } }
     // Without room, the old conversations go first, and the beginning that was used last stays.
-    b.limit = b.seats[three].session.bytes() + 300_000_000
+    b.limit = b.seats[three].session.bytes() + b.starts[0].start.bytes() + 50_000_000
     b.fit([three], 0)
     if b.starts.len() != 1 || b.seats[one].session.ids.len() + b.seats[two].session.ids.len() != 0 { fail MlxError { message: "the beginning was freed before the older conversations" } }
     b.limit = 1
@@ -337,12 +371,13 @@ priv fn check_talks(m: Model, ids: [u32]) needs { Mlx, std.sys.Fs, std.sys.Stdio
     say("ok     conversations: two that take turns give the same numbers as each alone")?
 }
 
-pub fn check_model(dir: str, from: str) needs { Mlx, std.sys.Fs, std.sys.Stdio } fails { MlxError } {
+pub fn check_model(dir: str, from: str, drafter: str) needs { Mlx, std.sys.Fs, std.sys.Stdio } fails { MlxError } {
     let texts = read_texts("$from/reference.bin")?
     check_texts(dir, "$from/texts.json")?
     bridge()?
     decode(dir)?
     let m = Model.open(Weights.open(dir)?)?
+    if drafter != "" { m.draft = .Some(Drafter.open(drafter)?) }
     let last = texts.len() - 1
     let short = texts[0..last]
     let long = texts[last..texts.len()]
@@ -361,6 +396,7 @@ pub fn check_model(dir: str, from: str) needs { Mlx, std.sys.Fs, std.sys.Stdio }
     bad += report("long text", run(m, long, false, false)?, 0, LONG)?
     check_steps(m, long[0].ids)?
     check_guesses(m, long[0].ids)?
+    if m.draft is .Some(_) { check_drafter(m, long[0].ids)? }
     check_points(m, long[0].ids)?
     check_talks(m, long[0].ids)?
     say("peak ${mlx_peak() / 1_000_000} MB")?

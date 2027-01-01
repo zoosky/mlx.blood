@@ -30,8 +30,8 @@ priv fn file_size(path: str) -> u64 needs { std.sys.Fs } fails { MlxError } {
     }
 }
 
-pub fn Weights.open(dir: str) -> Weights needs { std.sys.Fs } fails { MlxError } {
-    let path = "$dir/model-00001-of-00001.safetensors"
+pub fn Weights.open(dir: str) -> Weights needs { std.sys.Fs } fails { MlxError } { Weights.open_file("$dir/model-00001-of-00001.safetensors")? }
+pub fn Weights.open_file(path: str) -> Weights needs { std.sys.Fs } fails { MlxError } {
     let size = file_size(path)?
     if size < 8 { fail bad("$path is too short") }
     let first = read_part(path, 0, 8)?
@@ -64,7 +64,7 @@ pub fn Weights.open(dir: str) -> Weights needs { std.sys.Fs } fails { MlxError }
         std.Malformed { .. } => fail bad("the safetensors header is not UTF-8"),
         MlxError { message } => fail MlxError { message },
     }
-    Weights { path, base: 8 + head, tensors: out }
+    Weights { path: path.clone(), base: 8 + head, tensors: out }
 }
 
 /// The bytes of a tensor, or of entry `i` of its first axis.

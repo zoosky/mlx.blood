@@ -21,15 +21,21 @@ pub fn Guesser.push(mut g: Guesser, id: u32) {
 /// one. This rule was the best of 9 in a replay of the sessions of F012.
 priv fn many(same: u64) -> u64 { if same >= 10 { 7 } else if same >= 4 { 3 } else { 1 } }
 
+/// How many of the last tokens, up to 10, stood there before. 0 if there is no such place.
+pub fn Guesser.same(g: Guesser) -> u64 {
+    if g.found == 0 { return 0 }
+    let n = g.ids.len()
+    let same: u64 = 2
+    while same < 10 && same < g.found && g.ids[g.found - 1 - same] == g.ids[n - 1 - same] { same += 1 }
+    same
+}
+
 /// The next tokens, at most `most` and at most 7. None of them is `stop`, and only the last one can be special, that is `special` or more, so
 /// that an answer which ends there has no more tokens in the caches.
 pub fn Guesser.next(g: Guesser, most: u64, special: u32, stop: u32) -> Vec<u32> {
     let out: Vec<u32> = []
     if g.found == 0 { return out }
-    let n = g.ids.len()
-    let same: u64 = 2
-    while same < 10 && same < g.found && g.ids[g.found - 1 - same] == g.ids[n - 1 - same] { same += 1 }
-    let end = std.num.min(g.found + std.num.min(many(same), most), n)
+    let end = std.num.min(g.found + std.num.min(many(g.same()), most), g.ids.len())
     for i in g.found..end {
         let id = g.ids[i]
         if id == stop { break }

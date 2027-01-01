@@ -1,0 +1,223 @@
+/// DFlash2, the drafter of Inkling 2 Mini (Inco AI): guesses the 7 tokens after the last one in a single pass. The formulas follow draft.cu of
+/// llama.blood. Its guesses are checked by the model, see `attempt`, so nothing here can change an answer.
+///
+/// It reads the state of the model at every token before, 4 arrays of 2,304 numbers. One product makes a context vector of them, and another one
+/// the keys and values of all 5 layers, which stay in a `Context`. The block has 8 rows: the last token and 7 masks. All rows see each other and
+/// the 2,040 tokens before them.
+namespace mlx
+
+priv const DEPTH: u64 = 5
+priv const BLOCK: i32 = 8
+pub const MASK: u32 = 200056
+priv const FF: i32 = 6912
+/// Keys and values of a token: [layer][k, v][1024].
+priv const KV: i32 = 10240
+priv const RANK: i32 = 256
+/// Candidates for each place.
+priv const CHOICES: i32 = 16
+/// What the model gives for a token.
+pub const TAPS: i32 = 9216
+
+priv struct DraftLayer { q: Arr, kv: Arr, o: Arr, up: Arr, down: Arr, q_norm: Arr, k_norm: Arr, coef: Vec<Arr>, base: Vec<Arr>, norms: Vec<Arr> }
+/// The matrices are transposed, as those of the model.
+pub struct Drafter { fc: Arr, fc_norm: Arr, kv: Arr, norm: Arr, hid: Arr, pred: Arr, succ: Arr, layers: Vec<DraftLayer> }
+
+pub fn Drafter.open(dir: str) -> Drafter needs { Mlx, std.sys.Fs } fails { MlxError } {
+    let w = Weights.open_file("$dir/model.safetensors")?
+    let kvs: Vec<str> = []
+    for l in 0u64..DEPTH { for x in ["k", "v"] { kvs.push("layers.$l.self_attn.${x}_proj.weight") } }
+    for x in [("fc.weight", D, TAPS), ("layers.4.mlp.up_proj.weight", FF, D), ("candidate_selector.predecessor_codebook", 201024, RANK)] {
+        let t = w.tensors.lookup(x.0) ?? fail MlxError { message: "$dir has no DFlash2 drafter for Inkling 2 Mini" }
+        if t.shape != [x.1, x.2] || t.dtype != "BF16" { fail MlxError { message: "$dir has a drafter for another model" } }
+    }
+    let layers: Vec<DraftLayer> = []
+    for l in 0u64..DEPTH {
+        let n = "layers.$l"
+        layers.push(DraftLayer {
+            q: w.half(["$n.self_attn.q_proj.weight"])?, kv: w.half(kvs[2 * l..2 * l + 2])?, o: w.half(["$n.self_attn.o_proj.weight"])?,
+            up: w.half(["$n.mlp.gate_proj.weight", "$n.mlp.up_proj.weight"])?, down: w.half(["$n.mlp.down_proj.weight"])?,
+            q_norm: w.rows("$n.self_attn.q_norm.weight")?, k_norm: w.rows("$n.self_attn.k_norm.weight")?,
+            coef: [w.half(["$n.attention_conv.kernel_projection.weight"])?, w.half(["$n.mlp_conv.kernel_projection.weight"])?],
+            base: [w.rows("$n.attention_conv.base_kernel")?, w.rows("$n.mlp_conv.base_kernel")?],
+            norms: [w.rows("$n.input_layernorm.weight")?, w.rows("$n.post_attention_layernorm.weight")?],
+        })
+    }
+    Drafter {
+        fc: w.half(["fc.weight"])?, fc_norm: w.rows("hidden_norm.weight")?, kv: w.half(kvs)?, norm: w.rows("norm.weight")?,
+        hid: w.half(["candidate_selector.hidden_projection.weight"])?, pred: w.load("candidate_selector.predecessor_codebook")?,
+        succ: w.load("candidate_selector.successor_codebook")?, layers,
+    }
+}
+
+/// The keys and values of the tokens before, `used` rows, of which the first is at the position `first`. It holds more than the 2,040 rows that
+/// a block reads. So a conversation can go back by up to 2,056 tokens and more without a copy, and only then has less context for its guesses.
+@derive(Copy)
+pub struct Context { pub rows: Arr, pub used: i32, pub first: u64 }
+priv const HOLDS: i32 = 4096
+priv const STAY: i32 = 2048
+/// The bytes of one.
+pub const CONTEXT: u64 = 83_886_080
+
+pub fn Context.new(pos: u64) -> Context needs { Mlx } { Context { rows: zeros([HOLDS, KV], BF16), used: 0, first: pos } }
+/// A copy that shares nothing.
+pub fn Context.twin(c: Context) -> Context needs { Mlx } {
+    let n = std.num.min(c.used, STAY)
+    let rows = zeros([HOLDS, KV], BF16)
+    Context { rows: if n > 0 { rows.put(c.rows.slice([c.used - n, 0, c.used, KV]), 0) } else { rows }, used: n, first: c.first + (c.used - n).to_u64() }
+}
+/// Forgets the tokens from `pos` on.
+pub fn Context.back(mut c: Context, pos: u64) {
+    if pos < c.first {
+        c.first = pos
+        c.used = 0
+    } else { c.used = std.num.min(c.used.to_u64(), pos - c.first).to_i32() }
+}
+
+/// `x` [.., 128] by heads, normalized and turned by the angles of the positions from `pos` on. The result is [heads, t, 128].
+priv fn turned(x: Arr, heads: i32, t: i32, weight: Arr, pos: u64) -> Arr needs { Mlx } {
+    x.reshape([t, heads, 128]).permute([1, 0, 2]).to(F32).norm(weight, 1e-6f32).rope(10000.0f32, pos.to_i32())
+}
+
+/// Adds the states `taps` [t, TAPS] of the tokens from `pos` on.
+pub fn Drafter.read(d: Drafter, mut c: Context, taps: Arr, pos: u64, t: i32) needs { Mlx } {
+    if c.first + c.used.to_u64() != pos {
+        c.first = pos
+        c.used = 0
+    }
+    let kv = rms_norm(taps.project(d.fc).to(F32), d.fc_norm, t).project(d.kv)
+    let parts: Vec<Arr> = []
+    for l in 0i32..5 {
+        parts.push(turned(kv.slice([0, l * 2048, t, l * 2048 + 1024]), 8, t, d.layers[l.to_u64()].k_norm, pos).permute([1, 0, 2]).reshape([t, 1024]).to(BF16))
+        parts.push(kv.slice([0, l * 2048 + 1024, t, l * 2048 + 2048]).to(BF16))
+    }
+    if c.used + t > HOLDS { c = c.twin() }
+    c.rows = c.rows.put(concat(parts, 1), c.used)
+    c.used += t
+}
+
+/// Every row and the one before it in the block, each with its own weights: a constant per channel, and a part of `coef` per 16 channels.
+priv const TWO: str = r#"
+    uint row = thread_position_in_grid.y, col = thread_position_in_grid.x;
+    float sum = 0;
+    for (uint tap = 0; tap < 2 && tap <= row; tap++)
+        sum += (in2[(SIDE * 2 + tap) * 2304 + col] + in1[row * 576 + (SIDE * 2 + tap) * 144 + col / 16]) * in0[(row - tap) * 2304 + col];
+    out[row * 2304 + col] = metal::remove_reference_t<decltype(out[0])>(sum);
+"#
+priv fn two(x: Arr, coef: Arr, base: Arr, side: u32) -> Arr needs { Mlx } {
+    kernel_half("draft_two$side", "constant constexpr uint SIDE = $side;\n", TWO, [x, coef, base], [BLOCK, D], [D, BLOCK, 256])
+}
+
+/// The best 16 tokens of each row of logits as pairs of token and logit: first those of every 1,024 tokens, then of all.
+priv const KEEP_BEST: str = r#"
+inline void keep_best(thread float2 *best, float2 x) {
+    if (!(x.y > best[15].y)) return;
+    int i = 15;
+    for (; i > 0 && x.y > best[i - 1].y; i--) best[i] = best[i - 1];
+    best[i] = x;
+}
+"#
+priv const BEST_PART: str = r#"
+    uint part = thread_position_in_grid.x, row = thread_position_in_grid.y;
+    float2 best[16];
+    for (uint i = 0; i < 16; i++) best[i] = float2(0, -INFINITY);
+    for (uint id = part * 1024; id < min((part + 1) * 1024, V); id++) keep_best(best, float2(id, in0[size_t(row) * V + id]));
+    for (uint i = 0; i < 16; i++) { out[((row * 196 + part) * 16 + i) * 2] = best[i].x; out[((row * 196 + part) * 16 + i) * 2 + 1] = best[i].y; }
+"#
+priv const BEST_ALL: str = r#"
+    uint row = thread_position_in_grid.x;
+    float2 best[16];
+    for (uint i = 0; i < 16; i++) best[i] = float2(0, -INFINITY);
+    for (uint i = 0; i < 196 * 16; i++) keep_best(best, float2(in0[(row * 3136 + i) * 2], in0[(row * 3136 + i) * 2 + 1]));
+    for (uint i = 0; i < 16; i++) { out[(row * 16 + i) * 2] = best[i].x; out[(row * 16 + i) * 2 + 1] = best[i].y; }
+"#
+pub fn best_tokens(logits: Arr, t: i32) -> Arr needs { Mlx } {
+    let head = "$KEEP_BEST\nconstant constexpr uint V = $VOCAB;\n"
+    kernel("draft_best", head, BEST_ALL, [kernel("draft_part", head, BEST_PART, [logits], [t, 196, CHOICES, 2], [196, t, 28])], [t, CHOICES, 2], [t, 1, 1])
+}
+
+/// Place after place, the candidate with the best score: its logit and a score for the pair with the token before it, capped, over the
+/// temperature, and with a part of the noise that the model will draw with. Gives for every place the token and the probability that the
+/// drafter gives it.
+priv const WALK: str = r#"
+    uint lane = thread_position_in_grid.x, before = in4[0];
+    for (uint place = 0; place < 7; place++) {
+        float left[8], z[16], score[16], top = -INFINITY, all = 0;
+        for (uint k = 0; k < 8; k++) left[k] = float(in2[size_t(before) * 256 + lane * 8 + k]) * float(in1[place * 256 + lane * 8 + k]);
+        ulong key = ulong(in6[2 * place]) | ulong(in6[2 * place + 1]) << 32;
+        uint taken = 0;
+        for (uint c = 0; c < 16; c++) {
+            uint id = uint(in0[(place * 16 + c) * 2]);
+            float sum = 0;
+            for (uint k = 0; k < 8; k++) sum += left[k] * float(in3[size_t(id) * 256 + lane * 8 + k]);
+            z[c] = 30 * metal::precise::tanh((simd_sum(sum) + in0[(place * 16 + c) * 2 + 1]) / 30);
+            score[c] = z[c] * in5[0] + (in5[1] > 0 ? in5[1] * gumbel(key, id) : 0);
+            top = max(top, z[c]);
+            if (score[c] > score[taken]) taken = c;
+        }
+        for (uint c = 0; c < 16; c++) all += metal::exp(z[c] - top);
+        before = uint(in0[(place * 16 + taken) * 2]);
+        if (lane == 0) { out[place * 2] = before; out[place * 2 + 1] = metal::exp(z[taken] - top) / all; }
+    }
+"#
+/// The part of the noise. The drafter is less sure than the model, so all of it would be too much.
+priv const NOISE: f32 = 0.75f32
+
+/// The 7 tokens after `last`, which stands at the position after the context, each with its probability.
+/// `base` has the normalized embeddings of `last` and 7 masks.
+pub fn Drafter.guess(d: Drafter, c: Context, base: Arr, head: Arr, last: u32, by: Sampler) -> Vec<(u32, f32)> needs { Mlx } fails { MlxError } {
+    let mark = mlx_mark()
+    let pos = c.first + c.used.to_u64()
+    let from = c.used - std.num.min(c.used, STAY - BLOCK)
+    let h = base
+    for i in 0u64..DEPTH {
+        let l = d.layers.get_view(i) ?? fail MlxError { message: "no layer $i in the drafter" }
+        let at = i.to_i32() * 2048
+        let x = rms_norm(h, l.norms[0], BLOCK)
+        let coef = x.project(l.coef[0])
+        let y = two(x, coef, l.base[0], 0)
+        let q = turned(y.project(l.q), 32, BLOCK, l.q_norm, pos)
+        let kv = y.project(l.kv)
+        let own = turned(kv.slice([0, 0, BLOCK, 1024]), 8, BLOCK, l.k_norm, pos).permute([1, 0, 2]).reshape([BLOCK, 1024]).to(BF16)
+        let n = c.used - from + BLOCK
+        let k = concat([c.rows.slice([from, at, c.used, at + 1024]), own], 0).reshape([1, n, 8, 128]).permute([0, 2, 1, 3])
+        let v = concat([c.rows.slice([from, at + 1024, c.used, at + 2048]), kv.slice([0, 1024, BLOCK, 2048])], 0).reshape([1, n, 8, 128]).permute([0, 2, 1, 3])
+        let seen = attend(q.to(BF16).reshape([1, 32, BLOCK, 128]), k, v, 0.08838834764831845f32).permute([0, 2, 1, 3]).reshape([BLOCK, 4096])
+        h = h.add(two(seen.project(l.o), coef, l.base[0], 1))
+        let x2 = rms_norm(h, l.norms[1], BLOCK)
+        let coef2 = x2.project(l.coef[1])
+        let up = two(x2, coef2, l.base[1], 0).project(l.up).to(F32)
+        let gate = up.slice([0, 0, BLOCK, FF])
+        let act = gate.mul(gate.sigmoid()).mul(up.slice([0, FF, BLOCK, 2 * FF]))
+        h = h.add(two(act.project(l.down), coef2, l.base[1], 1))
+    }
+    let x = rms_norm(h, d.norm, BLOCK).slice([1, 0, BLOCK, D])
+    let hid = x.project(d.hid).to(F32)
+    let how = Arr.of_f32(if by.temp == 0.0f32 { [1.0f32, 0.0f32] } else { [1.0f32 / by.temp, NOISE] }, [2])
+    let out = kernel("draft_walk", GUMBEL, WALK, [best_tokens(products(x, head, 7, false), 7), hid, d.pred, d.succ, Arr.of_u32([last], [1]), how, key_array(by.keys(7))], [7, 2], [32, 1, 32])
+    eval([out, c.rows])?
+    let raw = out.floats(14)?
+    mlx_release(mark)
+    [(raw[2 * i].to_u32(), raw[2 * i + 1]) for i in 0u64..7]
+}
+
+/// How many guesses to check, from the probability of each: the number that makes the most tokens per time, with a step of 1 + n tokens
+/// that takes 1 + n / 5 times as long as one token.
+pub fn worth(sure: [f32]) -> u64 {
+    let best: u64 = 0
+    let rate = 0.0f32
+    let tokens = 1.0f32
+    let all = 1.0f32
+    for n in 0u64..sure.len() + 1 {
+        if n > 0 {
+            all *= sure[n - 1]
+            tokens += all
+        }
+        // The time of the drafter is spent already, and counts a tenth.
+        let r = tokens / (1.1f32 + 0.2f32 * n.to_f32())
+        if r > rate {
+            rate = r
+            best = n
+        }
+    }
+    best
+}

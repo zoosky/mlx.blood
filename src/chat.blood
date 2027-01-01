@@ -159,7 +159,7 @@ priv fn respond(m: Model, mut s: Stream, tok: Tokenizer, ids: [u32], question: u
             drawn.push(pick_next(m, mut s, next, mut by)?)
             t1 = std.perf.now_ns()
         } else {
-            for id in guess.next(limit - made - 1, tok.first_special, answer.stop) { next.push(id) }
+            for id in guesses(m, s, guess, by, next[0], limit - made - 1, tok.first_special, answer.stop)? { next.push(id) }
             let (out, row) = attempt(m, mut s, next, mut by)?
             row.free()
             drawn = out
@@ -325,12 +325,12 @@ priv fn converse(m: Model, tok: Tokenizer, start: Vec<u32>, limit: u64, mut by: 
     if w is .Some(_) { note("\n") }
 }
 
-/// Whether to guess tokens, from the name of the way.
-pub fn drafting(name: str) -> bool fails { MlxError } {
-    match name {
-        "none" => false
-        "copy" => true
-        _ => fail MlxError { message: "--draft must be none or copy" }
+/// What `--draft` asks for: whether to guess tokens, and the drafter if it names a folder.
+pub fn drafting(way: str) -> (bool, Option<Drafter>) needs { Mlx, std.sys.Fs } fails { MlxError } {
+    match way {
+        "none" => (false, .None)
+        "copy" => (true, .None)
+        _ => (true, .Some(Drafter.open(way) catch { MlxError { message } => fail MlxError { message: "--draft must be none, copy, or the folder of a drafter: $message" } }))
     }
 }
 priv fn decimal(text: str) -> f32 fails { MlxError } {
@@ -352,7 +352,7 @@ pub fn chat(args: [str]) needs { Mlx, std.sys.Env, std.sys.Fs, std.sys.Process, 
     let temp = TEMP
     let top_p = 1.0f32
     let seed: Option<u64> = .None
-    let guess = Guesser.new(true)
+    let way = "copy"
     let many = args.len() == 1 || is_option(args[1])
     let i: u64 = if many { 1 } else { 2 }
     while i < args.len() {
@@ -374,9 +374,9 @@ pub fn chat(args: [str]) needs { Mlx, std.sys.Env, std.sys.Fs, std.sys.Process, 
                 top_p = decimal(value)?
                 if !(top_p > 0.0f32 && top_p <= 1.0f32) { fail MlxError { message: "--top-p must be above 0 and at most 1" } }
             }
-            "--draft" => { guess = Guesser.new(drafting(value)?) }
+            "--draft" => { way = value }
             "--seed" => { seed = .Some(number(value)?) }
-            _ => fail MlxError { message: "unknown option ${args[i]}, use -n N, --system TEXT, --effort NAME, --temp T, --top-p P, --seed N, or --draft none|copy" }
+            _ => fail MlxError { message: "unknown option ${args[i]}, use -n N, --system TEXT, --effort NAME, --temp T, --top-p P, --seed N, or --draft none|copy|DIR" }
         }
         i += 2
     }
@@ -389,7 +389,10 @@ pub fn chat(args: [str]) needs { Mlx, std.sys.Env, std.sys.Fs, std.sys.Process, 
     let start_at = seed ?? random_seed()?
     if temp > 0.0f32 && seed is .None { note("[seed $start_at]\n") }
     let by = Sampler.new(temp, top_p, start_at)
+    let (guessing, drafter) = drafting(way)?
+    let guess = Guesser.new(guessing)
     let m = Model.open(Weights.open(args[0])?)?
+    m.draft = drafter
     // Only a conversation on a terminal goes on after Ctrl-C. Otherwise it ends the program as usual.
     let w: Option<std.sys.SignalWatcher> = if many && std.sys.Stdio.is_tty(0) {
         try { .Some(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup])?) } catch { std.sys.IoError { .. } => fail MlxError { message: "cannot watch for Ctrl-C" } }

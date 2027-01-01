@@ -56,7 +56,9 @@ pub struct Engine {
 }
 
 pub fn Engine.new(move tok: mlx.Tokenizer, move model: mlx.Model, effort: str, draft: bool, boot: str, limit: u64) -> Engine needs { mlx.Mlx } {
-    Engine { tok: move tok, model: move model, shelf: mlx.Shelf.new(TALKS, POINTS, limit), clock: 0, jobs: [], effort: effort.clone(), draft, boot: boot.clone() }
+    let shelf = mlx.Shelf.new(TALKS, POINTS, limit)
+    if model.draft is .Some(_) { shelf.extra = mlx.CONTEXT }
+    Engine { tok: move tok, model: move model, shelf: move shelf, clock: 0, jobs: [], effort: effort.clone(), draft, boot: boot.clone() }
 }
 pub fn Engine.waiting(en: Engine) -> u64 { en.jobs.len() }
 
@@ -171,7 +173,7 @@ priv fn Engine.compute(mut en: Engine, i: u64) needs { mlx.Mlx, std.sys.Fs, std.
     if en.jobs[i].last is .Some(id) {
         let ids: Vec<u32> = [id]
         let left = en.jobs[i].ask.limit - en.jobs[i].reply.made
-        for x in en.jobs[i].guess.next(left - 1, en.tok.first_special, en.jobs[i].answer.stop) { ids.push(x) }
+        for x in en.shelf.seats[k].session.guesses(en.model, en.jobs[i].guess, en.jobs[i].by, id, left - 1, en.tok.first_special, en.jobs[i].answer.stop)? { ids.push(x) }
         en.jobs[i].rounds += 1
         for x in en.shelf.seats[k].session.attempt(en.model, ids, mut en.jobs[i].by)? {
             en.jobs[i].guess.push(x)
@@ -196,7 +198,7 @@ priv fn Engine.compute(mut en: Engine, i: u64) needs { mlx.Mlx, std.sys.Fs, std.
         let busy = en.busy()
         en.shelf.fit(busy, 0)
     }
-    let id = en.jobs[i].by.next(en.shelf.seats[k].session.logits ?? fail mlx.MlxError { message: "there are no logits" })?
+    let id = en.jobs[i].by.next(en.shelf.seats[k].session.logits ?? fail mlx.MlxError { message: "there are no logits" }, mlx.VOCAB)?
     en.jobs[i].first = std.perf.now_ns()
     for x in en.jobs[i].ask.prompt { en.jobs[i].guess.push(x) }
     en.jobs[i].guess.push(id)

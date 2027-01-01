@@ -1,0 +1,48 @@
+/// The parts of the drafter that need no model. Needs a GPU.
+namespace mlx
+
+test "the number of guesses follows how sure they are" {
+    assert worth([]) == 0
+    assert worth([1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32]) == 7
+    assert worth([0.05f32, 1.0f32, 1.0f32]) == 0
+    assert worth([1.0f32, 1.0f32, 0.05f32, 1.0f32]) == 2
+}
+test "the best tokens of each row, in order" (seed: u64) {
+    provide { Mlx } {
+        mlx_open()?
+        let s = Sampler.new(1.0f32, 1.0f32, seed)
+        // Zeros with noise are random numbers without equal ones among the best.
+        let rows = kernel("noised_true", "$GUMBEL\nconstant constexpr bool ONE = true;\n", NOISED, [zeros([1, VOCAB], F32), Arr.of_f32([1.0f32], [1]), key_array(s.keys(3))], [3, VOCAB], [VOCAB, 3, 256])
+        let want = rows.neg().argsort_last().slice([0, 0, 3, 16]).words(48)?
+        let got = best_tokens(rows, 3).floats(96)?
+        let first = rows.max_last().floats(3)?
+        for i in 0u64..48 { assert got[2 * i] == want[i].to_f32() }
+        for r in 0u64..3 { assert got[32 * r + 1] == first[r] }
+    }
+}
+/// Rows of which all numbers are the position, which a bfloat16 has exactly up to 256.
+priv fn marked(from: i32, t: i32) -> Arr needs { Mlx } { arange(from, from + t, F32).reshape([t, 1]).broadcast([t, 10240]).to(BF16) }
+priv fn Context.shown(c: Context) -> Vec<f32> needs { Mlx } fails { MlxError } { c.rows.slice([0, 5, c.used, 6]).floats(c.used.to_u64())? }
+
+test "the context of the drafter goes back, and a copy goes on alone" {
+    provide { Mlx } {
+        mlx_open()?
+        let c = Context.new(10)
+        c.rows = c.rows.put(marked(10, 20), 0)
+        c.used = 20
+        let copy = c.twin()
+        c.back(15)
+        assert c.used == 5 && c.first == 10
+        c.rows = c.rows.put(marked(100, 2), c.used)
+        c.used += 2
+        assert c.shown()? == [10.0f32, 11.0f32, 12.0f32, 13.0f32, 14.0f32, 100.0f32, 101.0f32]
+        assert copy.used == 20 && copy.shown()?[19] == 29.0f32
+        // A place before all that it has leaves nothing.
+        c.back(4)
+        assert c.used == 0 && c.first == 4
+        // A copy has the last 2,048 rows at most.
+        let long = Context { rows: c.rows, used: 3000, first: 7 }
+        let less = long.twin()
+        assert less.used == 2048 && less.first == 959
+    }
+}

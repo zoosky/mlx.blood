@@ -1,6 +1,6 @@
 # Checks
 
-For every day there is `./mlx-blood check $M`, which needs only `reference.bin` and `texts.json` from here. The scripts below made those files, and they help to find the place of a mistake.
+For every day there is `./mlx-blood check $M`, which needs only `reference.bin` and `texts.json` from here. `./mlx-blood check $M check $D` also checks the drafter in the folder `D`. The scripts below made those files, and they help to find the place of a mistake.
 
 These scripts compare `mlx-blood` with the `transformers` implementation, with Ollama, and with the quantizer of `fouroversix`. The results are in `specs/content/features/f001-forward-pass.md`.
 
@@ -98,7 +98,10 @@ python3 check/terminal.py ./mlx-blood $M      # with 1, 2, 3, or 4 at the end, o
 ```sh
 uv pip install --python work/ref/bin/python openai==3.77.0
 work/ref/bin/python check/server.py $M        # or only some parts: answers talk turns share begin tools agent long errors line speed
+work/ref/bin/python check/server.py $M --draft $D    # with the drafter in the folder D
 ```
+
+Run it alone, and the model check and `blood test` too. The server needs up to 28 GB, and two of them next to another model can need more memory than the GPU gets.
 
 ## GPU time
 

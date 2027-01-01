@@ -1,6 +1,6 @@
 """Tests mlx-blood-server from outside, with the `openai` package and with plain connections. It starts and stops its own server.
 
-Run: python check/server.py MODEL_DIR [PART...], in the directory of the repository. Without a PART, all of them run.
+Run: python check/server.py MODEL_DIR [--draft WAY] [PART...], in the directory of the repository. Without a PART, all of them run.
 """
 import ast
 import json
@@ -15,7 +15,8 @@ import time
 from openai import APIStatusError, OpenAI
 
 MODEL, PARTS = sys.argv[1], sys.argv[2:]
-server = subprocess.Popen(["./mlx-blood-server", MODEL, "--port", "0"], stderr=subprocess.PIPE, text=True)
+DRAFT = [PARTS.pop(0), PARTS.pop(0)] if PARTS[:1] == ["--draft"] else []
+server = subprocess.Popen(["./mlx-blood-server", MODEL, "--port", "0", *DRAFT], stderr=subprocess.PIPE, text=True)
 log = []
 for line in server.stderr:
     log.append(line)
@@ -80,7 +81,7 @@ def answers():
     whole = ask(q)
     m = whole.choices[0]
     # The same steps as in the other program, so the same answer.
-    chat = subprocess.run(["./mlx-blood", "chat", MODEL, q, "--temp", "0"], capture_output=True, text=True)
+    chat = subprocess.run(["./mlx-blood", "chat", MODEL, q, *DRAFT, "--temp", "0"], capture_output=True, text=True)
     check("the answer is that of chat", m.message.content.strip() == chat.stdout.strip() and m.finish_reason == "stop", repr(m.message.content))
     text, thought, reason, usage = joined(ask(q, stream=True, stream_options={"include_usage": True}))
     check("a stream has the same text", (text, reason) == (m.message.content, "stop") and usage.completion_tokens == whole.usage.completion_tokens)
@@ -362,7 +363,7 @@ def speed():
             if has_text(c):
                 t0 = t0 or time.time()
         rates.append(299 / (time.time() - t0))
-    own = [float(re.search(r"([\d.]+) tokens per second", subprocess.run(["./mlx-blood", "chat", MODEL, q, "--temp", "0", "-n", "300"], capture_output=True, text=True).stderr)[1]) for _ in range(3)]
+    own = [float(re.search(r"([\d.]+) tokens per second", subprocess.run(["./mlx-blood", "chat", MODEL, q, *DRAFT, "--temp", "0", "-n", "300"], capture_output=True, text=True).stderr)[1]) for _ in range(3)]
     check("as fast as chat", max(rates) > 0.97 * max(own), f"server {[round(r, 1) for r in rates]}, chat {own} tokens per second")
 
 

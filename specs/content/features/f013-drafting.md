@@ -11,14 +11,14 @@ lead: "Guess the next tokens and check them in one step, so that an answer needs
 dependencies: ["f004", "f009"]
 acceptance:
   - text: "With temperature 0, an answer has the same tokens with and without drafting, on the stored prompts."
-    done: false
+    done: true
   - text: "With other temperatures, a test shows that the tokens follow the same probabilities as without drafting."
-    done: false
+    done: true
   - text: "The 10 tasks of F012 write at least 1.4 times as many tokens per second as without drafting, and as many are solved."
     done: false
   - text: "Conversations, points, and answers in turn work with drafting, and all checks pass."
-    done: false
-file_refs: ["src/array.blood", "src/attn.blood", "src/model.blood", "src/experts.blood", "src/guesser.blood", "src/session.blood", "src/chat.blood", "server/engine.blood"]
+    done: true
+file_refs: ["src/array.blood", "src/attn.blood", "src/model.blood", "src/experts.blood", "src/guesser.blood", "src/draft.blood", "src/sampler.blood", "src/session.blood", "src/chat.blood", "server/engine.blood"]
 related: ["e001", "f004", "f009", "f012"]
 ---
 
@@ -67,7 +67,7 @@ This is an estimate, because the text was not in the exact format of the model.
 
 1. **Same results.** Done, see below. Find why a token gets other logits in a longer step, and make them equal for up to 8 tokens.
 2. **Rounds with copied text.** Done, see below. Guess, check, keep what is right, and take back the rest from all caches. This needs no new model and tests everything that a drafter needs too.
-3. **The drafter**, with the rule for temperatures above 0: a guess stays with the probability that keeps the model's own distribution.
+3. **The drafter**, also for temperatures above 0. Done, see below, except for the 10 agent tasks.
 4. **Cheaper steps**, if the times then show that it matters: read an expert once when several tokens of a step choose it.
 
 Each step is measured before the next one begins.
@@ -136,6 +136,37 @@ The speed, for the first 120 tokens of an answer. Each is the best of 4 runs, in
 
 Copying alone will hardly reach the 1.4 times of the acceptance criteria, because a step with guesses takes longer. That is for the drafter.
 
+## Step 3: the drafter DFlash2
+
+```sh
+./mlx-blood chat $M --draft DIR           # the folder of incoai/Inkling-2-Mini-DFlash2, 990 MB
+./mlx-blood-server $M --draft DIR
+```
+
+`src/draft.blood` has the drafter, with the formulas of llama.blood. It reads the states of the model after visits 4, 22, and 40 and the last one, and guesses 7 tokens in one pass.
+
+- **At most 7 guesses, or fewer.** The drafter tells how sure it is of each. `worth` takes the number that gives the most tokens for the time. On 6 agent requests and 4 plain questions it was about as good as the best of 16 other rules.
+- **Copying comes first** if the last 10 tokens stood in the text before. Otherwise the drafter guesses.
+- **The same noise.** The model now draws with noise that depends only on the seed, the number of the draw, and the token ([F007](/features/f007-sampling)). The drafter knows it and guesses the draw itself. With temperature 1, that raised the tokens per round from 2.56 to 2.88 for plain questions and from 4.10 to 4.66 for agent requests, if all 7 guesses are checked. The model still draws exactly by its probabilities.
+- **Conversations.** The drafter needs the last 2,040 tokens. Its context has room for 4,096, so going back to a point needs no copy, and it goes along when a beginning is copied. It takes 84 MB for each conversation.
+
+**The product with the vocabulary** read its 922 MB again for every token of a step. Now up to 8 tokens share one reading: 1.45 ms for 7 rows, where it took 2.85 ms with a first shared version. This makes every step with guesses faster, also those with copied ones. The drafter takes 5.3 ms at best: 2.9 for its layers, 1.45 for the vocabulary, and 0.9 for the choice of the tokens.
+
+15 requests on the server, one after another, each with the same seed, and at most 300 tokens. **All 15 answers were the same.**
+
+| Answers | Without guesses | With the drafter | Tokens per step |
+| --- | --- | --- | --- |
+| 13 of the agent, 2,252 tokens | 39.0 per second | 85.1 | 3.67 |
+| 2 for prose, 598 tokens | 43.3 | 58.6 | 2.03 |
+
+The two ways ran one after the other, while builds used the Mac now and then.
+
+**Checks:** `./mlx-blood check $M check DIR` runs everything with the drafter. It also wants the same answer with and without it, after going back, and in a copy, enough right guesses, and no memory left behind. The last one found a real fault: a handle was kept twice, so that every round left 84 MB behind, and the peak was 89 GB. It is 23.3 GB now, against 21.9 without the drafter. All parts of `check/server.py` and `check/terminal.py` pass with copying and with the drafter. The model check compares the drafter only from token 1,294 to 1,413, so not past its 2,040 tokens. The 13 agent requests in the table above are all longer than that, and their answers were compared.
+
+**One request took more than 120 seconds** in a run where two test servers and Ollama worked at the same time. It did not happen again, neither with two servers for 200 seconds nor in the same tests alone. The likely reason is memory: the three together need about 78 GB, more than macOS gives the GPU of a Mac with 96 GB. That was not proven for this request. But later, with two model checks and the unit tests next to Ollama, MLX did report that the GPU was out of memory, and a check and a unit test failed. Each passes alone.
+
+**Open:** the 10 tasks of F012 with the drafter, and packed weights for the drafter, which could save 1 to 2 ms per round.
+
 ## What we learn from blood-mlx
 
 [blood-mlx](https://github.com/franalgaba/blood-mlx) runs another model, Qwen4-35B-A3B, in Blood with MLX. It has a DFlash2 drafter of the same form as ours: 5 layers, blocks of 8, and 16 candidates. Its licence is MIT, so code can be used with its notice. We read the code at b1bb034 and did not run it. The times are its own, on an M3 Ultra.
@@ -149,7 +180,7 @@ Copying alone will hardly reach the 1.4 times of the acceptance criteria, becaus
 
 **For step 4:** with several tokens in a step, it sorts the pairs of token and expert by the expert, so that rows with the same expert are computed next to each other. A round of 8 tokens takes 19.4 ms without the drafter there, 2.1 times a single token. Ours takes 2.4 times.
 
-**A limit of MLX:** it hands work to the GPU early when the arrays of a batch pass a limit of megabytes, and blood-mlx avoids that. In F004 a higher limit made our program slower. Now the best of 3 runs was 43.7 tokens per second with `MLX_MAX_MB_PER_BUFFER=1000`, 43.7 with 100000, and 41.7 without. The load of the Mac was at 46, so this is only a hint, to be measured again.
+**A limit of MLX, which does not matter for us:** it hands work to the GPU early when the arrays of a batch pass a limit of megabytes, and blood-mlx avoids that. In F004 a higher limit made our program slower. Now the best of 3 runs was 43.7 tokens per second with `MLX_MAX_MB_PER_BUFFER=1000`, 43.7 with 100000, and 41.7 without. The load of the Mac was at 46. For the drafter, measured with less noise, a higher limit changed nothing.
 
 **To do otherwise:**
 

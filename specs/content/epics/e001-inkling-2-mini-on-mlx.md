@@ -10,7 +10,7 @@ related: ["f001", "f002", "f003", "f004", "f005", "f006", "f007", "f008", "f009"
 
 ## Problem
 
-Inkling 2 Mini runs in llama.blood only on NVIDIA GPUs. mlx.blood runs it on a Mac at about 45 tokens per second.
+Inkling 2 Mini runs in llama.blood only on NVIDIA GPUs. mlx.blood runs it on a Mac at about 45 tokens per second, and with a drafter at 60 to 85.
 
 ## Target
 
@@ -32,7 +32,7 @@ Inkling 2 Mini runs in llama.blood only on NVIDIA GPUs. mlx.blood runs it on a M
 | F010 | A real coding agent, OpenCode, on the server. Done |
 | F011 | Faster first answers for agents. Done |
 | F012 | How reliable the coding agent is. Done |
-| F013 | Drafting, for fewer steps per answer. In progress: guesses from the text so far work, the drafter is next |
+| F013 | Drafting, for fewer steps per answer. In progress: copied guesses and the drafter work, the agent tasks with it are next |
 
 F003 comes before F004, because work on speed changes the code that the checks protect.
 
