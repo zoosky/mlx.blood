@@ -212,7 +212,7 @@ priv fn check_saved(m: Model, ids: [u32]) needs { Mlx, std.sys.Fs, std.sys.Env, 
         ask.push(ids[0])
         let known = read_on(m, mut c, ids, sizes)?
         // The conversation is ahead of its point now.
-        let size = c.store(path, mark)?
+        let size = c.store(path, mark, false)?
         let guessed: Vec<Vec<u32>> = []
         if m.draft is .Some(_) {
             if c.start(ask)? != n { fail MlxError { message: "the point that was saved is not there" } }

@@ -93,11 +93,11 @@ python3 check/terminal.py ./mlx-blood $M      # with 1, 2, 3, or 4 at the end, o
 
 ## The server
 
-`server.py` starts `mlx-blood-server` on a free port and uses it with the `openai` package and with plain connections: answers, a conversation, two that take turns, tools, a small agent, a long text, wrong requests, several requests at once, answers in turn, instructions that two conversations share, closed connections, and the speed next to `chat`.
+`server.py` starts `mlx-blood-server` on a free port and uses it with the `openai` package and with plain connections: answers, a conversation, two that take turns, tools, a small agent, a long text, wrong requests, several requests at once, answers in turn, instructions that two conversations share, conversations that go on after a restart, closed connections, and the speed next to `chat`.
 
 ```sh
 uv pip install --python work/ref/bin/python openai==3.77.0
-work/ref/bin/python check/server.py $M        # or only some parts: answers talk turns share begin tools agent long errors line speed
+work/ref/bin/python check/server.py $M        # or only some parts: answers talk turns share begin tools agent long errors line restart speed
 work/ref/bin/python check/server.py $M --draft $D    # with the drafter in the folder D
 ```
 

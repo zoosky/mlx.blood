@@ -1,7 +1,7 @@
-/// `mlx-blood-server DIR [--port N] [--effort NAME]`: the chat interface of OpenAI on 127.0.0.1.
+/// `mlx-blood-server DIR [OPTIONS]`, see USAGE: the chat interface of OpenAI on 127.0.0.1.
 namespace mlx_server
 
-priv const USAGE: str = "usage: mlx-blood-server DIR [--port N] [--effort none|minimal|low|medium|high|xhigh|max] [--cache GB] [--draft none|copy|DIR]\n  --port 8090    the port on 127.0.0.1, 0 for a free one\n  --effort none  how much the model thinks when a request has no reasoning_effort\n  --cache 8      the most GB for conversations in memory, next to the 21 GB of the model\n  --draft copy   guesses tokens from the text so far, for more speed and the same answers, none does not, and DIR takes the drafter DFlash2 in that folder"
+priv const USAGE: str = "usage: mlx-blood-server DIR [--port N] [--effort none|minimal|low|medium|high|xhigh|max] [--cache GB] [--draft none|copy|DIR] [--keep DIR] [--keep-limit GB]\n  --port 8090    the port on 127.0.0.1, 0 for a free one\n  --effort none  how much the model thinks when a request has no reasoning_effort\n  --cache 8      the most GB for conversations in memory, next to the 21 GB of the model\n  --draft copy   guesses tokens from the text so far, for more speed and the same answers, none does not, and DIR takes the drafter DFlash2 in that folder\n  --keep DIR     saves conversations in this folder when the server stops, to go on with them after the next start. Nothing is saved without it\n  --keep-limit 20  the most GB for these files"
 /// The most bytes of a request.
 priv const BODY: u64 = 16_777_216
 
@@ -11,6 +11,8 @@ priv fn serve(args: [str]) needs { mlx.Mlx, std.sys.Host } fails { mlx.MlxError,
     let effort = "none"
     let cache: u64 = 8
     let way = "copy"
+    let keep = ""
+    let most: Option<u64> = .None
     let i: u64 = 1
     while i + 1 < args.len() {
         match args[i] {
@@ -25,18 +27,35 @@ priv fn serve(args: [str]) needs { mlx.Mlx, std.sys.Host } fails { mlx.MlxError,
                 cache = mlx.number(args[i + 1])?
                 if cache == 0 || cache > 1000 { fail mlx.MlxError { message: "--cache must be from 1 to 1000" } }
             }
+            "--keep" => {
+                keep = args[i + 1].clone()
+                if keep == "" { fail mlx.MlxError { message: "--keep needs a folder" } }
+            }
+            "--keep-limit" => {
+                let n = mlx.number(args[i + 1])?
+                if n == 0 || n > 10_000 { fail mlx.MlxError { message: "--keep-limit must be from 1 to 10000" } }
+                most = .Some(n)
+            }
             _ => fail mlx.MlxError { message: USAGE }
         }
         i += 2
     }
+    if most is .Some(_) && keep == "" { fail mlx.MlxError { message: "--keep-limit needs --keep" } }
     // What can be wrong comes before the model, which takes seconds to load.
     let tok = mlx.Tokenizer.open(args[0])?
     let _ = mlx.chat_start(tok, "", effort)?
+    let lock: Option<std.sys.Fs.Lock> = if keep == "" { .None } else { .Some(mlx.lock_folder(keep)?) }
+    defer { if move lock is .Some(x) { x.release() } }
     mlx.mlx_open()?
     let (draft, drafter) = mlx.drafting(way)?
     let model = mlx.Model.open(mlx.Weights.open(args[0])?)?
     model.draft = drafter
-    let state = std.sync.Shared.new_mutex<Engine>(Engine.new(move tok, move model, effort, draft, "${mlx.random_seed()?}", cache * 1_000_000_000))
+    let folder = mlx.Folder.none()
+    if keep != "" {
+        folder = mlx.Folder.open(keep, (most ?? 20) * 1_000_000_000, model.mark()?, draft && model.draft is .Some(_))?
+        std.sys.Stdio.eprintln("conversations are saved in $keep, which has ${folder.count()} of them that can be used, ${folder.bytes() / 1_000_000} MB")
+    }
+    let state = std.sync.Shared.new_mutex<Engine>(Engine.new(move tok, move model, effort, draft, "${mlx.random_seed()?}", cache * 1_000_000_000, move folder))
     defer std.sync.Shared.release_mutex<Engine>(move state)
     let stop = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
     defer { stop.close() ?? () }
@@ -44,6 +63,7 @@ priv fn serve(args: [str]) needs { mlx.Mlx, std.sys.Host } fails { mlx.MlxError,
     defer h.release()
     std.sys.Stdio.eprintln("${MODEL} on http://127.0.0.1:${h.port()}/v1, effort $effort")
     provide { Server(state, h.port(), h), http.WorkerLane.None, http.PipeLane.None, http.SseHub.None, http.Ticker.None } { http.BoundServer.run_on_signals(move srv, stop)? }
+    std.sync.Shared.with_mutex(state, { mut en => en.keep() })
 }
 
 pub fn main() -> u8 {

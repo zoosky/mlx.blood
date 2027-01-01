@@ -45,12 +45,12 @@ priv fn made_talk(n: i32, more: i32, seed: u64) -> Session needs { Mlx } fails {
     }
     c
 }
-priv fn Session.gone(mut c: Session) needs { Mlx } {
+priv fn gone(mut c: Session) needs { Mlx } {
     c.clear()
     for a in c.s.held() { a.free() }
 }
 /// All bytes of a conversation that stands at a point.
-priv fn Session.shown(c: Session) -> Vec<Vec<u8>> needs { Mlx } fails { MlxError } {
+priv fn all_bytes(c: Session) -> Vec<Vec<u8>> needs { Mlx } fails { MlxError } {
     let out: Vec<Vec<u8>> = []
     for m in c.s.mem {
         let n = m.used.to_u64() * 1024
@@ -74,7 +74,7 @@ test "a file has the last point of a conversation, also when that has gone on" (
         let path = dir.join("a.talk")?
         for more in [0i32, 5] {
             let c = made_talk(20, more, seed % 1_000_000)?
-            let n = c.store(path, 77)?
+            let n = c.store(path, 77, false)?
             assert std.sys.Fs.stat(path)?.len == n
             assert !std.sys.Fs.exists("$path.part")?
             let f = Saved.open(path, 77)?
@@ -86,18 +86,18 @@ test "a file has the last point of a conversation, also when that has gone on" (
             ask.push(9_999)
             assert c.start(ask)? == 20
             assert d.ids == c.ids && d.s.pos == c.s.pos
-            assert d.shown()? == c.shown()?
+            assert all_bytes(d)? == all_bytes(c)?
             assert (d.s.context ?? Context.new(7)).first == (c.s.context ?? Context.new(8)).first
             assert d.reach(ask) == 20
             d.load(f, false)?
             assert d.s.context is .None
-            c.gone()
-            d.gone()
+            gone(mut c)
+            gone(mut d)
         }
         let none = Session.new(1)
-        assert none.store("$path.none", 77)? == 0
+        assert none.store("$path.none", 77, false)? == 0
         assert !std.sys.Fs.exists("$path.none")?
-        none.gone()
+        gone(mut none)
     }
 }
 
@@ -108,8 +108,8 @@ test "a file that is damaged, cut off, or from another model is not used" {
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = dir.join("a.talk")?
         let c = made_talk(20, 0, 3)?
-        let n = c.store(path, 77)?
-        let want = c.shown()?
+        let n = c.store(path, 77, false)?
+        let want = all_bytes(c)?
         let good = std.sys.Fs.read(path)?
         let before = mlx_active()
         assert (try Saved.open(path, 78)).is_err()
@@ -131,12 +131,12 @@ test "a file that is damaged, cut off, or from another model is not used" {
                 let .Ok(f) = r else { fail bad("the head is good") }
                 assert (try c.load(f, true)).is_err()
                 // The conversation is still there, and nothing was left behind.
-                assert c.ids.len() == 20 && c.shown()? == want
+                assert c.ids.len() == 20 && all_bytes(c)? == want
                 assert mlx_active() <= before + 1_000_000
             }
         }
         c.load(Saved.open(path, 77)?, true)?
-        assert c.shown()? == want
-        c.gone()
+        assert all_bytes(c)? == want
+        gone(mut c)
     }
 }

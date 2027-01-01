@@ -1,0 +1,135 @@
+/// The files of conversations in a folder, under a limit for all of them. Only one program at a time may use it, see `lock_folder`.
+namespace mlx
+
+/// `saved` is the head, or nothing when the file cannot be used. `old` is for one that a newer file replaces.
+priv struct Entry { pub path: str, bytes: u64, pub saved: Option<Saved>, old: bool }
+
+/// The files are in the order of their last use. `least` is the fewest tokens that are worth a file.
+pub struct Folder { dir: str, pub limit: u64, mark: u64, pub draft: bool, pub files: Vec<Entry>, pub least: u64 }
+
+/// No folder, where nothing is found and nothing is written.
+pub fn Folder.none() -> Folder { Folder { dir: "", limit: 0, mark: 0, draft: false, files: [], least: START } }
+
+/// Whether the name is one of ours, so that no other file is ever deleted: 16 digits and `.talk`.
+pub fn our_name(name: str) -> bool {
+    if name.len() != 21 || !name.ends_with(".talk") { return false }
+    let b = std.bytes.of_str(name)
+    for i in 0u64..16 { if !((b[i] >= 48 && b[i] <= 57) || (b[i] >= 97 && b[i] <= 102)) { return false } }
+    true
+}
+
+/// Makes the folder if it is missing, for this user only, and takes it for this program until the lock is released.
+pub fn lock_folder(dir: str) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { MlxError } {
+    try {
+        if !std.sys.Fs.exists(dir)? { std.sys.Fs.create_dir_mode(dir, 0o700)? }
+        std.sys.Fs.try_lock_path(std.path.join(dir, "lock"))? ?? fail bad("another server uses the folder $dir")
+    } catch {
+        std.sys.IoError { kind, .. } => fail bad("cannot use the folder $dir: $kind"),
+        MlxError { message } => fail MlxError { message },
+    }
+}
+
+/// Reads the heads of the files. Files with another mark than `mark` stay, but are not used, and are the first to go.
+/// Without `draft`, the context of the drafter is not loaded.
+pub fn Folder.open(dir: str, limit: u64, mark: u64, draft: bool) -> Folder needs { std.sys.Fs } fails { MlxError } {
+    let f = Folder { dir: dir.clone(), limit, mark, draft, files: [], least: START }
+    let times: Vec<i64> = []
+    try {
+        for x in std.sys.Fs.list(dir)? {
+            let path = std.path.join(dir, x.name)
+            // From a program that ended while it was writing.
+            if x.name.ends_with(".part") && our_name(x.name[0..x.name.len() - 5]) { std.sys.Fs.remove(path)? }
+            if x.kind != std.sys.FileKind.File || !our_name(x.name) { continue }
+            let s = std.sys.Fs.stat(path)?
+            let saved = (try Saved.open(path, mark)).ok()
+            let time = if saved is .Some(_) { s.modified.ns } else { std.i64.MIN }
+            let at: u64 = 0
+            while at < times.len() && times[at] <= time { at += 1 }
+            let _ = try times.insert(at, time)
+            let _ = try f.files.insert(at, Entry { path, bytes: s.len, saved, old: false })
+        }
+    } catch { std.sys.IoError { kind, .. } => fail bad("cannot read the folder $dir: $kind") }
+    f.shrink(0)?
+    f
+}
+pub fn Folder.bytes(f: Folder) -> u64 {
+    let n: u64 = 0
+    for x in f.files { n += x.bytes }
+    n
+}
+/// How many files can be used.
+pub fn Folder.count(f: Folder) -> u64 {
+    let n: u64 = 0
+    for x in f.files { if x.saved is .Some(_) { n += 1 } }
+    n
+}
+priv fn Folder.remove(mut f: Folder, i: u64) needs { std.sys.Fs } fails { MlxError } {
+    let path = f.files[i].path.clone()
+    std.sys.Fs.remove(path) catch { std.sys.IoError { kind, .. } => if kind != std.sys.IoKind.NotFound { fail bad("cannot delete $path: $kind") } }
+    let _ = try f.files.remove(i)
+}
+/// Deletes what was not used for the longest time, until `more` bytes fit under the limit too.
+priv fn Folder.shrink(mut f: Folder, more: u64) needs { std.sys.Fs } fails { MlxError } {
+    while f.files.len() > 0 && f.bytes() + more > f.limit { f.remove(0)? }
+}
+
+/// The number of the longest file that a request has all tokens of, and that is longer than `least`.
+pub fn Folder.find(f: Folder, ids: [u32], least: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let long = least
+    for i in 0u64..f.files.len() {
+        if f.files[i].saved is .Some(x) { if x.ids.len() > long && agreeing(x.ids, ids) == x.ids.len() {
+            best = .Some(i)
+            long = x.ids.len()
+        } }
+    }
+    best
+}
+/// Notes that file number `i` was used now, also for the next start of the program.
+pub fn Folder.touch(mut f: Folder, i: u64) needs { std.sys.Fs } {
+    let x = f.files[i].clone()
+    let _ = try std.sys.Fs.set_times(x.path, .Omit, .Now)
+    let _ = try f.files.remove(i)
+    f.files.push(x)
+}
+/// Does not use file number `i` again. It is the first to go.
+pub fn Folder.refuse(mut f: Folder, i: u64) {
+    let x = f.files[i].clone()
+    x.saved = .None
+    let _ = try f.files.remove(i)
+    let _ = try f.files.insert(0, x)
+}
+
+/// Writes the last point of a conversation, or a kept beginning. The file replaces those from earlier in the same conversation.
+pub fn Folder.put(mut f: Folder, c: Session, begin: bool) needs { Mlx, std.sys.Fs } fails { MlxError } {
+    let (ids, rows, n) = c.outline()
+    if ids.len() < f.least || n > f.limit { return }
+    for i in 0u64..f.files.len() {
+        let .Some(x) = f.files[i].saved else { continue }
+        if x.begin != begin { continue }
+        if x.ids == ids && x.rows >= rows { return f.touch(i) }
+        f.files[i].old = if begin { x.ids == ids } else { agreeing(x.ids, ids) == x.ids.len() }
+    }
+    // Room comes first, so that the files are never above the limit.
+    let i: u64 = 0
+    while i < f.files.len() && f.bytes() + n > f.limit { if f.files[i].old { f.remove(i)? } else { i += 1 } }
+    f.shrink(n)?
+    let raw = std.bytes.Bytes.new()
+    for id in ids { raw.push_u32_le(id) }
+    let path = std.path.join(f.dir, "${hex16(std.hash.xxh64(raw, if begin { 1 } else { 0 }))}.talk")
+    let bytes = c.store(path, f.mark, begin)?
+    let j: u64 = 0
+    while j < f.files.len() {
+        if f.files[j].path == path { let _ = try f.files.remove(j) } else if f.files[j].old { f.remove(j)? } else { j += 1 }
+    }
+    f.files.push(Entry { path, bytes, saved: .Some(Saved.open(path, f.mark)?), old: false })
+}
+priv fn hex16(x: u64) -> str {
+    let out = ""
+    let digits = "0123456789abcdef"
+    for i in 0u64..16 {
+        let d = (x >> (60 - 4 * i)) & 15
+        out.push(digits[d..d + 1])
+    }
+    out
+}

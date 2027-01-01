@@ -1,0 +1,156 @@
+/// The files of a folder, with made-up numbers instead of a model. Needs a GPU.
+namespace mlx
+
+priv fn opened(dir: str, limit: u64) -> Folder needs { std.sys.Fs } fails { MlxError } {
+    let f = Folder.open(dir, limit, 77, true)?
+    f.least = 1
+    f
+}
+/// The tokens of the files in their order, as numbers of tokens.
+priv fn lengths(f: Folder) -> Vec<u64> { [if x.saved is .Some(s) { s.ids.len() } else { 0 } for x in f.files] }
+priv fn names_in(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = [x.name.clone() for x in std.sys.Fs.list(dir)?]
+    out.sort()
+    out
+}
+
+test "only files with 16 digits and .talk are ours" {
+    assert our_name("0123456789abcdef.talk")
+    for x in ["", "a.talk", "0123456789abcdeg.talk", "0123456789ABCDEF.talk", "0123456789abcdef.text", "00123456789abcdef.talk", "0123456789abcdef.talk.part"] { assert !our_name(x) }
+}
+
+test "the files of a folder: found again, replaced, and under the limit" {
+    provide { Mlx, std.sys.SystemFs, std.sys.SystemEnv } {
+        mlx_open()?
+        let tmp = std.r#test.TempDir.with_prefix("keep")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.join("new")?
+        let lock = lock_folder(dir)?
+        defer lock.release()
+        assert std.sys.Fs.stat(dir)?.mode & 0o777 == 0o700
+        let second = try lock_folder(dir)
+        match move second {
+            .Ok(x) => {
+                x.release()
+                fail bad("two programs have the folder")
+            }
+            .Err(_) => {}
+        }
+        let f = opened(dir, 1_000_000_000)?
+        let a = made_talk(20, 5, 1)?
+        let b = made_talk(30, 0, 2)?
+        f.put(a, false)?
+        f.put(b, false)?
+        assert lengths(f) == [20, 30]
+        for x in f.files { assert std.sys.Fs.stat(x.path)?.mode & 0o777 == 0o600 }
+        // The same again is not written, and counts as used.
+        f.put(a, false)?
+        assert lengths(f) == [30, 20]
+        let ask = a.ids.clone()
+        assert f.find(ask, 0) == .Some(1)
+        assert f.find(ask, 19) == .Some(1)
+        assert f.find(ask, 20) is .None
+        assert f.find(ask[0..19], 0) is .None
+        // A beginning with the same tokens has a file of its own, and the conversation that goes on replaces only the conversation.
+        f.put(a, true)?
+        a.save()?
+        f.put(a, false)?
+        assert lengths(f) == [30, 20, 25]
+        assert [if x.saved is .Some(s) { s.begin } else { false } for x in f.files] == [false, true, false]
+        assert f.find(ask, 0) == .Some(2)
+        // What is not ours stays, also what a program left that was stopped while it was writing under another name.
+        let other = std.path.join(dir, "letter.talk")
+        std.sys.Fs.write(other, [1, 2, 3])?
+        std.sys.Fs.write(std.path.join(dir, "0123456789abcdef.talk.part"), [1, 2, 3])?
+        let g = opened(dir, 1_000_000_000)?
+        assert lengths(g) == lengths(f) && g.bytes() == f.bytes()
+        assert std.sys.Fs.exists(other)? && names_in(dir)?.len() == 5
+        // Used is used, also for the next start.
+        g.touch(0)
+        assert lengths(opened(dir, 1_000_000_000)?) == [20, 25, 30]
+        // Files of another model are not used, and go first.
+        assert Folder.open(dir, 1_000_000_000, 78, true)?.count() == 0
+        let size = g.files[2].bytes
+        let c = made_talk(28, 0, 3)?
+        c.store(std.path.join(dir, "ffffffffffffffff.talk"), 78, false)?
+        let h = opened(dir, 1_000_000_000)?
+        assert lengths(h) == [0, 20, 25, 30]
+        h.limit = h.bytes()
+        let d = made_talk(27, 0, 4)?
+        h.put(d, false)?
+        assert lengths(h) == [20, 25, 30, 27] && h.bytes() <= h.limit
+        h.limit = 2 * size
+        h.put(c, false)?
+        assert lengths(h) == [27, 28] && h.bytes() <= h.limit
+        // One that never fits deletes nothing.
+        h.limit = 2 * size - 1
+        let long = made_talk(90, 0, 5)?
+        h.limit = h.bytes()
+        h.put(long, false)?
+        assert lengths(h) == [27, 28]
+        // A lower limit counts from the start.
+        assert lengths(opened(dir, size)?) == [28]
+        assert names_in(dir)?.len() == 3 && std.sys.Fs.exists(other)?
+        let all = [a, b, c, d, long]
+        for x in mut all { gone(mut x) }
+    }
+}
+
+test "conversations and beginnings come back after a restart" {
+    provide { Mlx, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        mlx_open()?
+        let tmp = std.r#test.TempDir.with_prefix("keep")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.join("k")?
+        lock_folder(dir)?.release()
+        let n: u64 = 1100
+        let h = Shelf.new(4, 2, 8_000_000_000)
+        h.folder = Folder.open(dir, 4_000_000_000, 77, true)?
+        let c = made_talk(n.to_i32(), 3, 1)?
+        let ask = c.ids[0..n].to_vec()
+        ask.push(5)
+        let b = made_talk(1030, 0, 2)?
+        let other = b.ids.clone()
+        other.push(5)
+        h.seats.push(Seat { session: c, used: 1 })
+        h.seats.push(Seat { session: b, used: 2 })
+        h.keep_start(1, [])?
+        assert h.keep() == 3
+        // The conversation goes on from its place in memory. That is how it must look after loading.
+        assert h.start(ask, [])? == .Some((0, n))
+        let want = all_bytes(h.seats[0].session)?
+        // With an answer in the other, a new one goes on from the beginning.
+        assert h.start(other, [1])? == .Some((2, 1030))
+        let begun = all_bytes(h.seats[2].session)?
+        h.clear()
+
+        let g = Shelf.new(4, 2, 8_000_000_000)
+        g.folder = Folder.open(dir, 4_000_000_000, 77, true)?
+        assert g.folder.count() == 3
+        // Of the two files with the same tokens, one is enough here.
+        let (i, had) = g.start(other, [])? ?? (9, 9)
+        assert i == 0 && had == 1030 && all_bytes(g.seats[0].session)? == begun
+        // An answer is written in it, so the other one needs a place of its own.
+        assert g.start(ask, [0])? == .Some((1, n))
+        assert all_bytes(g.seats[1].session)? == want
+        // It is in memory now, and that is used even when the file is gone.
+        for x in g.folder.files { std.sys.Fs.remove(x.path)? }
+        assert g.start(ask, [0])? == .Some((1, n))
+        g.clear()
+
+        // Damage that shows only when all is read: the request starts without the file, and nothing else is lost.
+        h.folder = Folder.open(dir, 4_000_000_000, 77, true)?
+        let d = made_talk(n.to_i32(), 0, 1)?
+        h.folder.put(d, false)?
+        let path = h.folder.files[0].path.clone()
+        let raw = std.sys.Fs.read(path)?
+        raw[raw.len() / 2] = raw[raw.len() / 2] ^ 1
+        std.sys.Fs.write(path, raw)?
+        h.seats[1].session = made_talk(1030, 0, 2)?
+        let (_, none) = h.start(ask, [])? ?? (9, 9)
+        assert none == 0 && h.folder.count() == 0
+        assert h.start(other, [])? == .Some((1, 1030))
+        h.clear()
+        gone(mut d)
+    }
+}

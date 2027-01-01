@@ -2,7 +2,7 @@
 /// conversation up to there, and not with the answer after it.
 ///
 /// It has 8 words of 64 bits, which are SIGN, FORMAT, the mark of the model, the number of tokens, the rows of the drafter's context, the
-/// position of the first of them, a zero, and a checksum of all that and the tokens. The tokens, the arrays of `pieces`, and a checksum of those
+/// position of the first of them, 1 for a kept beginning or 0, and a checksum of all that and the tokens. The tokens, the arrays of `pieces`, and a checksum of those
 /// follow. So the number of tokens and that of rows tell the length of the file. The checksums find damage, and not somebody who changes a file on purpose.
 namespace mlx
 
@@ -67,22 +67,33 @@ priv fn Session.arrays(c: Session, rows: u64) -> Vec<Arr> needs { Mlx } {
     out
 }
 
+/// The position of the last point, the rows of the drafter's context that a file has for it, and the position of the first of them.
+priv fn Session.extent(c: Session) -> (u64, u64, u64) {
+    let pos = c.places[c.places.len() - 1].point.pos
+    let .Some(now) = c.s.context else { return (pos, 0, 0) }
+    let x = now
+    x.back(pos)
+    let rows = std.num.min(x.used, STAY).to_u64()
+    (pos, rows, x.first + x.used.to_u64() - rows)
+}
+/// What a file of the conversation has: its tokens, the rows of the drafter's context, and the bytes. There are no tokens without a point.
+pub fn Session.outline(c: Session) -> (Vec<u32>, u64, u64) {
+    if c.places.is_empty() { return ([], 0, 0) }
+    let (pos, rows, _) = c.extent()
+    (c.ids[0..pos].to_vec(), rows, length(pos, rows))
+}
+
+/// The bytes of a file with the beginning.
+pub fn Start.file_bytes(b: Start) -> u64 { length(b.ids.len(), if b.s.context is .Some(x) { std.num.min(x.used, STAY).to_u64() } else { 0 }) }
+
 /// Writes the last point to a file that only the user can read, and returns its bytes, or 0 when there is no point. `mark` is that of
-/// `Model.mark`. The file gets its name when it is complete, so that a crash leaves no half of one under it.
-pub fn Session.store(c: Session, path: str, mark: u64) -> u64 needs { Mlx, std.sys.Fs } fails { MlxError } {
+/// `Model.mark`, and `begin` tells that it is a kept beginning. The file gets its name when it is complete, so that a crash leaves no half of one under it.
+pub fn Session.store(c: Session, path: str, mark: u64, begin: bool) -> u64 needs { Mlx, std.sys.Fs } fails { MlxError } {
     if c.places.is_empty() { return 0 }
     if c.s.plain { fail MlxError { message: "a conversation in plain mode cannot be saved" } }
-    let pos = c.places[c.places.len() - 1].point.pos
-    let rows: u64 = 0
-    let first: u64 = 0
-    if c.s.context is .Some(now) {
-        let x = now
-        x.back(pos)
-        rows = std.num.min(x.used, STAY).to_u64()
-        first = x.first + x.used.to_u64() - rows
-    }
+    let (pos, rows, first) = c.extent()
     let head = std.bytes.Bytes.new()
-    for x in [SIGN, FORMAT, mark, pos, rows, first, 0u64] { head.push_u64_le(x) }
+    for x in [SIGN, FORMAT, mark, pos, rows, first, if begin { 1u64 } else { 0u64 }] { head.push_u64_le(x) }
     let ids = std.bytes.Bytes.new()
     for id in c.ids[0..pos] { ids.push_u32_le(id) }
     head.push_u64_le(std.hash.xxh64(ids, std.hash.xxh64(head, 0)))
@@ -128,7 +139,7 @@ priv fn Session.write_to(c: Session, fd: std.os.Fd, path: str, head: [u8], ids: 
 }
 
 /// The head of a file, which is enough to know whether a request can go on from it.
-pub struct Saved { pub path: str, pub ids: Vec<u32>, rows: u64, first: u64 }
+pub struct Saved { pub path: str, pub ids: Vec<u32>, pub rows: u64, first: u64, pub begin: bool }
 
 /// Reads the head. Fails when the file is damaged, has another length than its head tells, or is from a model with another mark.
 pub fn Saved.open(path: str, mark: u64) -> Saved needs { std.sys.Fs } fails { MlxError } {
@@ -142,7 +153,7 @@ pub fn Saved.open(path: str, mark: u64) -> Saved needs { std.sys.Fs } fails { Ml
     let ids = read_part(path, HEAD, 4 * pos)?
     if word64(head, 7) != std.hash.xxh64(ids, std.hash.xxh64(head[0..HEAD - 8], 0)) { fail bad("$path is damaged") }
     if word64(head, 2) != mark { fail bad("$path is from another model or version") }
-    Saved { path: path.clone(), ids: [word(ids, i) for i in 0u64..pos], rows, first: word64(head, 5) }
+    Saved { path: path.clone(), ids: [word(ids, i) for i in 0u64..pos], rows, first: word64(head, 5), begin: word64(head, 6) == 1 }
 }
 
 /// Forgets the conversation, and goes on from the file. Then the numbers are those of a conversation that went back to the point. When this fails,
@@ -159,6 +170,14 @@ pub fn Session.load(mut c: Session, f: Saved, draft: bool) needs { Mlx, std.sys.
     c.now(.Some(logits))
     // A request that asks the same again, or something else after it, has to come back to here.
     c.save()?
+}
+/// The beginning in a file.
+pub fn Start.load(f: Saved, draft: bool) -> Start needs { Mlx, std.sys.Fs } fails { MlxError } {
+    let pool = mlx_mark()
+    let got = try load_pieces(f, draft)
+    mlx_release(pool)
+    let (s, logits) = got?
+    Start { ids: f.ids.clone(), s, logits }
 }
 priv fn load_pieces(f: Saved, draft: bool) -> (Stream, Arr) needs { Mlx, std.sys.Fs } fails { MlxError } {
     let pos = f.ids.len()

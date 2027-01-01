@@ -4,11 +4,13 @@ Run: python check/server.py MODEL_DIR [--draft WAY] [PART...], in the directory 
 """
 import ast
 import json
+import os
 import re
 import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -16,18 +18,34 @@ from openai import APIStatusError, OpenAI
 
 MODEL, PARTS = sys.argv[1], sys.argv[2:]
 DRAFT = [PARTS.pop(0), PARTS.pop(0)] if PARTS[:1] == ["--draft"] else []
-server = subprocess.Popen(["./mlx-blood-server", MODEL, "--port", "0", *DRAFT], stderr=subprocess.PIPE, text=True)
-log = []
-for line in server.stderr:
-    log.append(line)
-    if found := re.search(r"127\.0\.0\.1:(\d+)", line):
-        break
-else:
-    sys.exit("the server did not start: " + "".join(log))
-PORT = int(found[1])
-threading.Thread(target=lambda: log.extend(server.stderr), daemon=True).start()
-client = OpenAI(base_url=f"http://127.0.0.1:{PORT}/v1", api_key="none", max_retries=0, timeout=120)
-bad = 0
+server, log, bad = None, [], 0
+
+
+def start(*more):
+    """Starts the server. Only one may run at a time, because each has the whole model in memory."""
+    global server, log, reader, PORT, client
+    server, log = subprocess.Popen(["./mlx-blood-server", MODEL, "--port", "0", *DRAFT, *more], stderr=subprocess.PIPE, text=True), []
+    for line in server.stderr:
+        log.append(line)
+        if found := re.search(r"127\.0\.0\.1:(\d+)", line):
+            break
+    else:
+        sys.exit("the server did not start: " + "".join(log))
+    PORT = int(found[1])
+    reader = threading.Thread(target=lambda out, to: to.extend(out), args=(server.stderr, log), daemon=True)
+    reader.start()
+    client = OpenAI(base_url=f"http://127.0.0.1:{PORT}/v1", api_key="none", max_retries=0, timeout=120)
+
+
+def stop():
+    """Ends the server as Ctrl-C does, and returns what it wrote to the terminal and how long it took."""
+    t = time.time()
+    server.send_signal(signal.SIGINT)
+    code = server.wait(60)
+    took = time.time() - t
+    reader.join()
+    check("the server ends without an error", code == 0, f"status {code}, {took:.1f} s")
+    return "".join(log), took
 
 
 def check(name, ok, note=""):
@@ -353,6 +371,75 @@ def line():
     check("also while a long question is read", time.time() - t < 2, f"{time.time() - t:.2f} s")
 
 
+def restart():
+    """Conversations in files. The same questions go to a server that runs on, and to one that is stopped in between."""
+    rules = "You are a careful helper. " + " ".join(f"Rule {i}: keep item {i} of the list in mind." for i in range(300))
+    first = {"role": "user", "content": "Name ten rivers in Europe, one per line, without anything else."}
+    then = {"role": "user", "content": "Write two sentences about the first one."}
+    # Most programs leave out the thinking. If all is sent back, the server that runs on has read the answer already, and a file has only the
+    # question. Then the answer is read in other steps, which changes the last bits of the numbers, so the next answer can differ.
+    ways = ("without the thinking", "with everything")
+    talks = {k: [{"role": "system", "content": f"{rules} This is the one {k}."}, first] for k in ways}
+
+    def turn(messages):
+        t, begun = time.time(), None
+        stream = []
+        for c in ask(messages, stream=True, max_tokens=400, stream_options={"include_usage": True}, reasoning_effort="low"):
+            if has_text(c):
+                begun = begun or time.time() - t
+            stream.append(c)
+        text, thought, reason, usage = joined(stream)
+        return (text, thought), usage.prompt_tokens_details.cached_tokens, usage.prompt_tokens, round(begun or 99, 2)
+
+    def after(one):
+        return {k: talks[k] + [{"role": "assistant", "content": one[k][0][0]} | ({"reasoning_content": one[k][0][1]} if k == ways[1] else {}), then] for k in ways}
+
+    one = {k: turn(talks[k]) for k in ways}
+    two = {k: turn(after(one)[k]) for k in ways}
+    check("without --keep nothing is saved", "sav" not in stop()[0])
+    with tempfile.TemporaryDirectory() as tmp:
+        keep = os.path.join(tmp, "keep")
+
+        def files():
+            return [os.path.join(keep, n) for n in sorted(os.listdir(keep)) if n.endswith(".talk")]
+
+        start("--keep", keep)
+        check("the answers before the restart", all(turn(talks[k])[0] == one[k][0] for k in ways))
+        other = subprocess.run(["./mlx-blood-server", MODEL, "--port", "0", "--keep", keep], capture_output=True, text=True, timeout=20)
+        check("a second server cannot use the folder", other.returncode == 1 and "another server" in other.stderr, other.stderr.strip()[-60:])
+        check("nothing is written before the end", files() == [])
+        said, took = stop()
+        modes = {oct(os.stat(p).st_mode & 0o777) for p in files()} | {oct(os.stat(keep).st_mode & 0o777)}
+        check("two conversations and two beginnings are saved", len(files()) == 4 and modes == {"0o600", "0o700"}, f"{sum(map(os.path.getsize, files())) / 1e9:.1f} GB in {took:.1f} s, {modes}")
+
+        start("--keep", keep)
+        got = {k: turn(after(one)[k]) for k in ways}
+        for k in ways:
+            check(f"{k}, the conversation goes on after a restart", got[k][1] >= one[k][2] and got[k][3] < 2, f"{got[k][1]} of {got[k][2]} tokens, first piece after {got[k][3]} s, without a restart {two[k][1]} tokens and {two[k][3]} s")
+            same = got[k][0] == two[k][0]
+            check(f"{k}, the answer is {'the same' if same else 'another one'}", (same or k == ways[1]) and len(got[k][0][0]) > 100, f"{len(got[k][0][0])} characters and {len(got[k][0][1])} of thinking, {got[k][0][0][:50]!r}")
+        k = ways[0]
+        new = turn([talks[k][0], {"role": "user", "content": "What is 2 plus 3? Reply with only the number."}])
+        check("a new conversation goes on after the saved instructions", new[1] > 3000 and new[3] < 1 and "5" in new[0][0], str(new[1:]))
+        stop()
+
+        # Damage in the middle, which is found only when all is read.
+        for p in files():
+            with open(p, "r+b") as f:
+                f.seek(os.path.getsize(p) // 2)
+                b = f.read(1)
+                f.seek(-1, 1)
+                f.write(bytes([b[0] ^ 1]))
+        start("--keep", keep, "--keep-limit", "1")
+        kept = files()
+        got = turn(after(one)[k])
+        check("damaged files are not used", got[1] == 0 and len(got[0][0]) > 100 and "is damaged" in "".join(log), f"{len(kept)} files at the start, {got[1:]}, the answer is {'the same' if got[0] == two[k][0] else 'another one'}")
+        stop()
+        size = sum(map(os.path.getsize, files()))
+        check("the files stay under the limit", 0 < size <= 1e9, f"{len(files())} files, {size / 1e9:.2f} GB")
+    start()
+
+
 def speed():
     q = "Write 400 words about the history of tea."
     ask("Hi", max_tokens=1)
@@ -367,8 +454,9 @@ def speed():
     check("as fast as chat", max(rates) > 0.97 * max(own), f"server {[round(r, 1) for r in rates]}, chat {own} tokens per second")
 
 
+start()
 try:
-    for part in (answers, talk, turns, share, begin, tools, agent, long, errors, line, speed):
+    for part in (answers, talk, turns, share, begin, tools, agent, long, errors, line, restart, speed):
         if not PARTS or part.__name__ in PARTS:
             part()
     # After another program used the GPU, as chat in speed(), the first step takes up to 4 s, and nothing can stop a step.

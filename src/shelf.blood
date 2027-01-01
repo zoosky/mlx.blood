@@ -1,4 +1,5 @@
-/// Several conversations in memory, each with its own caches, so that a request does not end the conversation of another program.
+/// Several conversations in memory, each with its own caches, so that a request does not end the conversation of another program. Those in
+/// the files of a folder count too, if there is one.
 namespace mlx
 
 priv struct Seat {
@@ -20,10 +21,10 @@ pub const START: u64 = 1024
 priv struct Kept { pub start: Start, used: u64 }
 
 /// `limit` is in bytes, and `extra` too: what a new conversation needs for the drafter.
-pub struct Shelf { pub seats: Vec<Seat>, pub starts: Vec<Kept>, clock: u64, most: u64, points: u64, pub limit: u64, pub extra: u64 }
+pub struct Shelf { pub seats: Vec<Seat>, pub starts: Vec<Kept>, clock: u64, most: u64, points: u64, pub limit: u64, pub extra: u64, pub folder: Folder }
 
 /// Holds at most `most` conversations with `points` places to go on from in each, and frees old ones to stay under `limit` bytes.
-pub fn Shelf.new(most: u64, points: u64, limit: u64) -> Shelf { Shelf { seats: [], starts: [], clock: 0, most, points, limit, extra: 0 } }
+pub fn Shelf.new(most: u64, points: u64, limit: u64) -> Shelf { Shelf { seats: [], starts: [], clock: 0, most, points, limit, extra: 0, folder: Folder.none() } }
 
 /// What there is to know of a conversation for the choice: how many tokens of the request it has, how many it holds, when it was used, and
 /// whether an answer is written there.
@@ -119,16 +120,20 @@ pub fn Shelf.fit(mut h: Shelf, busy: [u64], more: u64) needs { Mlx } {
 
 /// Finds the conversation for the tokens of a request, and goes to the last place that agrees with them.
 /// Returns its number, which stays the same, and how many of the tokens it has read already. Answers are written in the conversations `busy`.
-/// If a kept beginning has more of them than any conversation, a new one goes on from its copy.
+/// If a kept beginning has more of them than any conversation, a new one goes on from its copy. If a file has many more, it is loaded.
 /// There is none when the request has to wait for one of them, for a place or for memory. If nothing is busy, there always is one.
-pub fn Shelf.start(mut h: Shelf, ids: [u32], busy: [u64]) -> Option<(u64, u64)> needs { Mlx } fails { MlxError } {
+pub fn Shelf.start(mut h: Shelf, ids: [u32], busy: [u64]) -> Option<(u64, u64)> needs { Mlx, std.sys.Fs, std.sys.Stdio } fails { MlxError } {
     let offers = h.offers(ids, busy)
     let reach: u64 = 0
     for x in offers { if !x.busy { reach = std.num.max(reach, x.reach) } }
     let start = h.find_start(ids, reach)
-    if start is .Some(_) { for k in 0u64..offers.len() { offers[k].reach = 0 } }
+    let known = if start is .Some(j) { h.starts[j].start.ids.len() } else { reach }
+    // To read a few tokens is faster than to load a file.
+    let file = h.folder.find(ids, known + START - 1)
+    let fresh = start is .Some(_) || file is .Some(_)
+    if fresh { for k in 0u64..offers.len() { offers[k].reach = 0 } }
     let i = choose(offers, h.most) ?? return .None
-    let had = if start is .Some(_) { 0 } else if i < h.seats.len() { h.seats[i].session.reach(ids) } else { 0 }
+    let had = if fresh { 0 } else if i < h.seats.len() { h.seats[i].session.reach(ids) } else { 0 }
     let more = (ids.len() - had) * TOKEN + POINT + (if had == 0 { EMPTY + h.extra } else { 0 })
     let held = if had == 0 { 0 } else { h.seats[i].session.bytes() }
     for b in busy { held += h.seats[b].session.bytes() }
@@ -139,6 +144,16 @@ pub fn Shelf.start(mut h: Shelf, ids: [u32], busy: [u64]) -> Option<(u64, u64)> 
     mine.push(i)
     h.clock += 1
     h.seats[i].used = h.clock
+    if file is .Some(f) {
+        h.fit(mine, more)
+        start = h.load(i, f) catch { MlxError { message } => {
+            // The file is not used again, so this ends.
+            std.sys.Stdio.eprintln("a file is not used: $message")
+            h.folder.refuse(f)
+            return h.start(ids, busy)?
+        } }
+        if start is .None { return .Some((i, h.seats[i].session.ids.len())) }
+    }
     if start is .Some(j) {
         // Before anything is freed, because that could be this beginning.
         h.starts[j].used = h.clock
@@ -151,6 +166,58 @@ pub fn Shelf.start(mut h: Shelf, ids: [u32], busy: [u64]) -> Option<(u64, u64)> 
     h.fit(mine, more)
     let n = h.seats[i].session.start(ids)?
     .Some((i, n))
+}
+
+/// Loads file number `f`: a beginning to the others, whose number it returns, and everything else to conversation `i`.
+priv fn Shelf.load(mut h: Shelf, i: u64, f: u64) -> Option<u64> needs { Mlx, std.sys.Fs, std.sys.Stdio } fails { MlxError } {
+    let from = std.perf.now_ns()
+    let x = h.folder.files[f].saved.clone() ?? fail bad("${h.folder.files[f].path} cannot be used")
+    let small = x.ids.len() * TOKEN + POINT <= h.limit / 4
+    let out: Option<u64> = .None
+    if x.begin && small {
+        let start = Start.load(x, h.folder.draft)?
+        if h.starts.len() == STARTS { if h.old_start() is .Some(old) { h.drop_start(old) } }
+        h.starts.push(Kept { start, used: h.clock })
+        out = .Some(h.starts.len() - 1)
+    } else { h.seats[i].session.load(x, h.folder.draft)? }
+    h.folder.touch(f)
+    std.sys.Stdio.eprintln("loaded ${x.ids.len()} tokens from a file in ${std.f64.round(ms(from, std.perf.now_ns()))} ms")
+    out
+}
+
+/// What can be written to a file, and when a request last had it.
+priv struct Item { used: u64, begin: bool, at: u64, bytes: u64 }
+/// Writes the conversations and beginnings to the folder: those that were used last, as many as fit under its limit. Returns how many it has now.
+pub fn Shelf.keep(mut h: Shelf) -> u64 needs { Mlx, std.sys.Fs, std.sys.Stdio } {
+    let items: Vec<Item> = []
+    for i in 0u64..h.seats.len() {
+        let (ids, _, bytes) = h.seats[i].session.outline()
+        if ids.len() >= h.folder.least { items.push(Item { used: h.seats[i].used, begin: false, at: i, bytes }) }
+    }
+    for i in 0u64..h.starts.len() { items.push(Item { used: h.starts[i].used, begin: true, at: i, bytes: h.starts[i].start.file_bytes() }) }
+    items.sort_by({ a, b => b.used.cmp(a.used) })
+    let n: u64 = 0
+    let sum: u64 = 0
+    while n < items.len() && sum + items[n].bytes <= h.folder.limit {
+        sum += items[n].bytes
+        n += 1
+    }
+    let done: u64 = 0
+    // The last one that is written counts as the last one used.
+    for k in 0u64..n {
+        let x = items[n - 1 - k]
+        try {
+            if x.begin { h.keep_file(x.at)? } else { h.folder.put(h.seats[x.at].session, false)? }
+            done += 1
+        } catch { MlxError { message } => std.sys.Stdio.eprintln("a conversation is not saved: $message") }
+    }
+    done
+}
+priv fn Shelf.keep_file(mut h: Shelf, i: u64) needs { Mlx, std.sys.Fs } fails { MlxError } {
+    let c = h.starts[i].start.talk()?
+    let r = try h.folder.put(c, true)
+    c.forget(0)
+    r?
 }
 
 /// Forgets the conversation `at` after an error, and all that are not busy, because the memory may be full.

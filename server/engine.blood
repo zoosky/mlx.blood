@@ -55,10 +55,19 @@ pub struct Engine {
     boot: str
 }
 
-pub fn Engine.new(move tok: mlx.Tokenizer, move model: mlx.Model, effort: str, draft: bool, boot: str, limit: u64) -> Engine needs { mlx.Mlx } {
+pub fn Engine.new(move tok: mlx.Tokenizer, move model: mlx.Model, effort: str, draft: bool, boot: str, limit: u64, move folder: mlx.Folder) -> Engine needs { mlx.Mlx } {
     let shelf = mlx.Shelf.new(TALKS, POINTS, limit)
+    shelf.folder = move folder
     if model.draft is .Some(_) { shelf.extra = mlx.CONTEXT }
     Engine { tok: move tok, model: move model, shelf: move shelf, clock: 0, jobs: [], effort: effort.clone(), draft, boot: boot.clone() }
+}
+/// Writes the conversations to the folder, when the server stops.
+pub fn Engine.keep(mut en: Engine) needs { mlx.Mlx, std.sys.Fs, std.sys.Stdio } {
+    if en.shelf.folder.limit == 0 { return }
+    let from = std.perf.now_ns()
+    std.sys.Stdio.eprintln("saving the conversations ...")
+    let n = en.shelf.keep()
+    std.sys.Stdio.eprintln("saved $n in ${std.f64.round(mlx.ms(from, std.perf.now_ns()) / 100.0f64) / 10.0f64} s, the folder has ${en.shelf.folder.files.len()} files with ${en.shelf.folder.bytes() / 1_000_000} MB")
 }
 pub fn Engine.waiting(en: Engine) -> u64 { en.jobs.len() }
 
@@ -95,7 +104,7 @@ priv fn Engine.busy(en: Engine) -> Vec<u64> {
     out
 }
 /// Gives the next requests in the line a conversation, as long as there is room.
-priv fn Engine.admit(mut en: Engine) needs { mlx.Mlx, std.sys.Stdio } {
+priv fn Engine.admit(mut en: Engine) needs { mlx.Mlx, std.sys.Fs, std.sys.Stdio } {
     for i in 0u64..en.jobs.len() {
         if en.jobs[i].done || en.jobs[i].seat is .Some(_) { continue }
         let busy = en.busy()

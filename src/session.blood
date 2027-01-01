@@ -33,7 +33,7 @@ pub fn Session.now(mut c: Session, logits: Option<Arr>) needs { Mlx } {
     c.logits = logits
 }
 /// Forgets the points from number `n` on.
-priv fn Session.forget(mut c: Session, n: u64) needs { Mlx } {
+pub fn Session.forget(mut c: Session, n: u64) needs { Mlx } {
     while c.places.len() > n {
         let p = c.places[c.places.len() - 1]
         p.point.free()
@@ -55,6 +55,11 @@ pub fn Start.bytes(b: Start) -> u64 { b.s.bytes() }
 pub fn Start.free(b: Start) needs { Mlx } {
     for a in b.s.held() { a.free() }
     b.logits.free()
+}
+/// The beginning as a conversation with a point at its end, to write it to a file. They share the caches, so only its points may be freed.
+pub fn Start.talk(b: Start) -> Session needs { Mlx } fails { MlxError } {
+    let s = Stream { pos: b.s.pos, plain: b.s.plain, mem: b.s.mem.clone(), context: b.s.context, taps: .None, tracing: false, trace: [] }
+    Session { s, ids: b.ids.clone(), places: [Place { point: b.s.save()?, logits: b.logits.keep() }], most: 1, logits: .None }
 }
 /// Forgets the conversation, and goes on from a copy of the beginning.
 pub fn Session.begin(mut c: Session, b: Start) needs { Mlx } fails { MlxError } {

@@ -11,18 +11,18 @@ lead: "Go on with a long conversation after a restart of the server in about a s
 dependencies: ["f009", "f011"]
 acceptance:
   - text: "After a restart, a conversation of 40,000 tokens goes on, and the first token of the next answer comes in under 2 s."
-    done: false
+    done: true
   - text: "The answer has the same bytes as without the restart, with and without the drafter. The check compares this."
     done: false
   - text: "After a restart, the first step of OpenCode in a known project begins its answer in under 1 s."
     done: false
   - text: "A file that is cut off, damaged, or from another model or version is not used. The server reads the prompt instead."
-    done: false
+    done: true
   - text: "The files stay under their limit, only the user can read them, and without the option nothing is written."
-    done: false
+    done: true
   - text: "While a conversation is saved, another answer pauses for at most 0.2 s at a time."
     done: false
-file_refs: ["src/saved.blood", "src/saved_tests.blood", "src/check.blood", "src/session.blood", "src/shelf.blood", "src/model.blood", "src/attn.blood", "src/draft.blood", "src/mlx_shim.c", "server/engine.blood", "server/main.blood"]
+file_refs: ["src/saved.blood", "src/saved_tests.blood", "src/folder.blood", "src/folder_tests.blood", "src/check.blood", "src/session.blood", "src/shelf.blood", "src/model.blood", "src/attn.blood", "src/draft.blood", "src/mlx_shim.c", "server/engine.blood", "server/main.blood", "check/server.py"]
 related: ["e001", "f005", "f006", "f009", "f011", "f013"]
 ---
 
@@ -76,7 +76,7 @@ The kept beginnings are saved in the same way. Older points are not.
 
 1. **`--keep DIR`** turns it on, and `--keep-limit GB` sets the most for all files. The files that were not used for the longest time go first. Without `--keep`, nothing is written.
 2. **One file for each conversation**, with a head: the format, the [mark](/glossary/terms/g013-mark) of the model, the tokens, and a checksum. It is written under another name and renamed when it is complete.
-3. **Finding it:** at the start the server reads only the heads. A request goes to the place that has most of its tokens, in memory or on the disk. In memory wins if both have the same.
+3. **Finding it:** at the start the server reads only the heads. A request goes to the place that has most of its tokens, in memory or on the disk. In memory wins unless the file has at least 1,024 tokens more, because fewer are read faster than a file is loaded.
 4. **Writing in pieces** between the steps, so that other answers go on.
 
 ## Risks
@@ -88,7 +88,7 @@ The kept beginnings are saved in the same way. Older points are not.
 
 ## Results of step 1
 
-`src/saved.blood` writes the last point of a conversation to a file, and goes on from it. Nothing uses it yet but the checks. Measured on 2027-01-01:
+`src/saved.blood` writes the last point of a conversation to a file, and goes on from it. Measured on 2027-01-01:
 
 | Tokens | File | Write | Load, with the checksum |
 | --- | --- | --- | --- |
@@ -105,10 +105,34 @@ These are 3 rounds each in the code of the library, with made-up numbers and no 
 
 The model check takes 132 s with the drafter, and 14 s of that are new.
 
+## Results of step 2
+
+`mlx-blood-server` has `--keep DIR` and `--keep-limit GB`, 20 if not given. `src/folder.blood` has the files, and `src/shelf.blood` chooses between them and the memory. Measured on 2027-01-01 with source code of 40,592 tokens as the text:
+
+| First token of the next answer | Time |
+| --- | --- |
+| All is read again | 67.5 s |
+| Without a restart | 0.26 s |
+| After a restart, with the drafter | 0.73 s |
+| After a restart, with copying, from the file that the server with the drafter wrote | 0.75 s |
+
+Each is one run. 0.46 s of it is loading the file of 1.5 GB. It had just been written, so macOS may have had it in memory. The server takes about 5 s to start, and saved this conversation in 0.5 s when it stopped.
+
+- **The same answer, if the thinking is left out.** Then the server goes back to the last question with and without a restart, and the answers had the same bytes, with the drafter and with copying, at 4,300 and at 40,600 tokens.
+- **Maybe another answer, if everything is sent back,** the thinking too. The server that runs on has the last answer in memory, token by token. The file ends at the question, so the answer is read again, in one step. That changes the last bits of the numbers, and in the check the next answer was another one. The same happens today when a conversation is freed from memory. So the second acceptance item stays open. To save the end of the conversation too would solve it, for about 170 MB more in each file.
+- **What is saved:** conversations and kept beginnings of at least 1,024 tokens, each in a file of its own. A file replaces those from earlier in the same conversation. If not all fit under the limit, those that were used last are saved.
+- **What is deleted:** only files with names as ours, 16 digits and `.talk`. Those of another model or version are not used, and go first.
+- **A damaged file** shows only when all of it is read. Then the server reads the prompt, and the other conversations stay.
+- **One server for each folder.** It holds a lock on a file there, and a second one ends with a message before it loads the model.
+- **Only Ctrl-C and `kill` save.** After a crash, or when the window of the terminal is closed, the conversations since the last start are lost. Step 3 makes that smaller.
+- **Do the tests find mistakes?** 5 wrong versions were made on purpose: no room made before writing, a beginning that counts as a conversation, no time set at use, an error at a damaged file, and a file that agrees only in part. The unit tests find all 5.
+
+While a file is loaded, other answers wait, up to 0.9 s for 81,000 tokens. The acceptance has no limit for that, only for saving.
+
 ## Steps
 
 1. **Done.** Save and load a point in the library, with a check that compares bytes, and damaged files.
-2. The files of the server, with the limit, and saving when it stops.
+2. **Done.** The files of the server, with the limit, and saving when it stops.
 3. Saving when a conversation is freed or not used, in pieces.
 4. OpenCode with a restart in the middle of a session, in the sandbox of F010.
 
