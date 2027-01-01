@@ -1,7 +1,7 @@
 """Lets OpenCode do 10 small tasks with mlx-blood-server, and judges the results with checks that it does not see.
 
     python3 check/agent.py WORK_DIR selftest             # the checks and the sandbox, without a model
-    python3 check/agent.py WORK_DIR MODEL_DIR [TASK...]
+    python3 check/agent.py WORK_DIR MODEL_DIR [--draft WAY] [TASK...]
 
 OpenCode runs commands without asking. So it runs in a sandbox of macOS that writes only below WORK_DIR/box, reads no other files of the user,
 and connects only to the server and to itself. The script stops if the sandbox does not hold.
@@ -12,6 +12,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 HERE = pathlib.Path(__file__).resolve().parent.parent
 WORK = pathlib.Path(sys.argv[1]).resolve()
 BOX = WORK / "box"
+NAMES = sys.argv[3:]
+DRAFT = [NAMES.pop(0), NAMES.pop(0)] if NAMES[:1] == ["--draft"] else []
 SERVER, RECORDER, OPENCODE, SECONDS = 8090, 8091, 8092, 180
 
 SANDBOX = """(version 1)
@@ -242,7 +244,7 @@ if sys.argv[2] == "selftest":
         print("ok    " if ok else "FAILED", name, "| as given:", before[1], "" if after[0] else "| solution: " + after[1])
     print("the sandbox holds;", f"{bad} checks are wrong" if bad else "all checks work")
     sys.exit(bad > 0)
-server = subprocess.Popen([str(HERE / "mlx-blood-server"), sys.argv[2], "--port", str(SERVER)], stderr=open(WORK / "server.log", "w"))
+server = subprocess.Popen([str(HERE / "mlx-blood-server"), sys.argv[2], "--port", str(SERVER), *DRAFT], stderr=open(WORK / "server.log", "w"))
 try:
     while "http://" not in (WORK / "server.log").read_text():
         if server.poll() is not None:
@@ -250,7 +252,7 @@ try:
         time.sleep(0.2)
     recorder = ThreadingHTTPServer(("127.0.0.1", RECORDER), Recorder)
     threading.Thread(target=recorder.serve_forever, daemon=True).start()
-    results = [run(name) for name in sys.argv[3:] or TASKS]
+    results = [run(name) for name in NAMES or TASKS]
     print(f"{sum(r[0] for r in results)} of {len(results)} solved, {sum(r[1] for r in results)} stuck, {sum(r[2] for r in results)} out of time")
 finally:
     server.send_signal(signal.SIGINT)

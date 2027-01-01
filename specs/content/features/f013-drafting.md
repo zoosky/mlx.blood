@@ -15,7 +15,7 @@ acceptance:
   - text: "With other temperatures, a test shows that the tokens follow the same probabilities as without drafting."
     done: true
   - text: "The 10 tasks of F012 write at least 1.4 times as many tokens per second as without drafting, and as many are solved."
-    done: false
+    done: true
   - text: "Conversations, points, and answers in turn work with drafting, and all checks pass."
     done: true
 file_refs: ["src/array.blood", "src/attn.blood", "src/model.blood", "src/experts.blood", "src/guesser.blood", "src/draft.blood", "src/sampler.blood", "src/session.blood", "src/chat.blood", "server/engine.blood"]
@@ -67,7 +67,7 @@ This is an estimate, because the text was not in the exact format of the model.
 
 1. **Same results.** Done, see below. Find why a token gets other logits in a longer step, and make them equal for up to 8 tokens.
 2. **Rounds with copied text.** Done, see below. Guess, check, keep what is right, and take back the rest from all caches. This needs no new model and tests everything that a drafter needs too.
-3. **The drafter**, also for temperatures above 0. Done, see below, except for the 10 agent tasks.
+3. **The drafter**, also for temperatures above 0. Done, see below.
 4. **Cheaper steps**, if the times then show that it matters: read an expert once when several tokens of a step choose it.
 
 Each step is measured before the next one begins.
@@ -165,7 +165,21 @@ The two ways ran one after the other, while builds used the Mac now and then.
 
 **One request took more than 120 seconds** in a run where two test servers and Ollama worked at the same time. It did not happen again, neither with two servers for 200 seconds nor in the same tests alone. The likely reason is memory: the three together need about 78 GB, more than macOS gives the GPU of a Mac with 96 GB. That was not proven for this request. But later, with two model checks and the unit tests next to Ollama, MLX did report that the GPU was out of memory, and a check and a unit test failed. Each passes alone.
 
-**Open:** the 10 tasks of F012 with the drafter, and packed weights for the drafter, which could save 1 to 2 ms per round.
+**The 10 tasks of F012**, once without guesses and once with the drafter, on 2027-01-01. Each way did 5 tasks first and 5 second.
+
+| | Without guesses | With the drafter |
+| --- | --- | --- |
+| Solved | 8 | 10 |
+| Out of time (180 s) | 2 | 0 |
+| Time for all tasks | 864 s | 466 s |
+| Tokens per second while answering | 18.7 | 43.8 |
+| Tokens per step | 1.00 | 3.90 |
+
+- **2.3 times as many tokens per second.** The goal was 1.4.
+- **Both are about half as fast as usual**, because Ollama answered other requests on the same GPU the whole time. OpenCode also asks for a title while the first answer is written. So only the comparison counts, not the speeds.
+- **The drafter does not make the agent better.** The 2 tasks that failed ran out of time. Without guesses but with a free GPU, all 10 were solved in F012. One run of each way cannot show a small difference.
+
+**Open:** packed weights for the drafter, which could save 1 to 2 ms per round.
 
 ## What we learn from blood-mlx
 

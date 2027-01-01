@@ -120,4 +120,5 @@ GPU_OUT=b.tsv MLX_MAX_OPS_PER_BUFFER=0 DYLD_INSERT_LIBRARIES=$PWD/gpu_time.dylib
 ```sh
 python3 check/agent.py work/agent selftest       # the checks and the sandbox, without the model
 python3 check/agent.py work/agent $M             # about 9 minutes, or name some tasks
+python3 check/agent.py work/agent $M --draft $D  # with the drafter in the folder D
 ```
