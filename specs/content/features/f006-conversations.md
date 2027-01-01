@@ -68,7 +68,7 @@ So single runs of the quantized model vary more than those without quantization,
 ## Limits
 
 - A line on a terminal had at most 1,023 bytes, and a pasted text with several lines became several questions. F008 solves both.
-- A conversation cannot be saved, or gone back in.
+- A conversation cannot be saved, or gone back in. [F014](/features/f014-conversations-on-disk) proposes saving for the server.
 - No conversation near 128,000 tokens was held. The refusal was tested with a limit of 300.
 
 ## Not part of this

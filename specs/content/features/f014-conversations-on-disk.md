@@ -1,0 +1,98 @@
+---
+title: "Conversations on disk"
+uid: 01a2d21a-da4c-75b8-aaa3-a1879eb97eac
+alias: "f014"
+state: "proposed"
+priority: "medium"
+complexity: "medium"
+epic: "e001"
+date: 2027-01-01
+lead: "Go on with a long conversation after a restart of the server in about a second, without reading it again."
+dependencies: ["f009", "f011"]
+acceptance:
+  - text: "After a restart, a conversation of 40,000 tokens goes on, and the first token of the next answer comes in under 2 s."
+    done: false
+  - text: "The answer has the same bytes as without the restart, with and without the drafter. The check compares this."
+    done: false
+  - text: "After a restart, the first step of OpenCode in a known project begins its answer in under 1 s."
+    done: false
+  - text: "A file that is cut off, damaged, or from another model or version is not used. The server reads the prompt instead."
+    done: false
+  - text: "The files stay under their limit, only the user can read them, and without the option nothing is written."
+    done: false
+  - text: "While a conversation is saved, another answer pauses for at most 0.2 s at a time."
+    done: false
+file_refs: ["src/session.blood", "src/shelf.blood", "src/model.blood", "src/attn.blood", "src/draft.blood", "src/mlx_shim.c", "server/engine.blood", "server/main.blood"]
+related: ["e001", "f005", "f006", "f009", "f011", "f013"]
+---
+
+## Problem
+
+The server keeps conversations in memory ([F011](/features/f011-faster-first-answers)). When it stops, they are gone, and the next request reads everything again. The same happens when a conversation is freed because the limit of 8 GB is reached. Reading gets slower with the length, so this hurts most in long sessions.
+
+## Is it worth it?
+
+Measured on 2027-01-01 on a quiet Mac, before anything was built:
+
+| Tokens | Read again | File | Load from the disk | With SHA-256 | Write |
+| --- | --- | --- | --- | --- | --- |
+| 6,190 | 6.4 s | 0.4 GB | 0.14 s | 0.28 s | 0.2 s |
+| 19,681 | 24.5 s | 0.9 GB | 0.22 s | 0.52 s | 0.3 s |
+| 40,410 | 72.7 s | 1.5 GB | 0.37 s | 0.87 s | 0.3 s |
+| 80,972 | 250 s | 2.9 GB | 0.71 s | 1.6 s | 0.5 s |
+
+- **Reading** is the time to the first token in the server, once for each length, with source code as the text.
+- **Loading** is a test program, not the server. It writes random numbers in arrays of the shapes of a saved point, reads them without the file cache of macOS, makes MLX arrays of them, and lets the GPU read all. The table has the slower of 2 rounds on the internal disk. A second SSD was about as fast. What came back was the same each time.
+- **Not in the table:** finding the file, and the step for the new tokens, about 0.1 s for a short question.
+
+**So loading is about 45 times as fast at 6,000 tokens, and 350 times at 81,000.** With SHA-256 it is 20 and 150 times.
+
+**What that means for us today is less.** In 132 requests of our runs with OpenCode, the median was about 5,000 tokens and the longest 12,843. There a restart costs 5 to 15 s. The gain is large only for longer sessions. How often a server is restarted in the middle of one was not measured.
+
+## What is saved
+
+The last point of a conversation, which is the place before its last answer. The next request agrees with the conversation up to there, because most programs leave out what the model thought.
+
+| Part | Size |
+| --- | --- |
+| Keys and values of the 8 visits that keep everything | 32 KB for each token |
+| The last 1,023 rows of the other 40 visits, and the inputs of the convolutions | 170 MB |
+| The context of the drafter, if there is one | At most 84 MB |
+| The logits and the tokens | About 1 MB |
+
+The kept beginnings are saved in the same way. Older points are not.
+
+## Options for when to save
+
+| Option | After a crash | Written |
+| --- | --- | --- |
+| A. After every question | Nothing is lost | About 0.35 GB for each step of an agent, so about 25 GB for 71 requests |
+| B. When the server stops, and when a conversation is freed | All is lost | Little |
+| C. As B, and when a conversation was not used for 30 s | Only the last steps are lost | Little more than B |
+
+**Proposal: C.** A wears the disk for nothing, because each file replaces the one before. The 30 s are a guess.
+
+## Design
+
+1. **`--keep DIR`** turns it on, and `--keep-limit GB` sets the most for all files. The files that were not used for the longest time go first. Without `--keep`, nothing is written.
+2. **One file for each conversation**, with a head: format, model, the version of the arithmetic, MLX, with or without the drafter, the tokens, and the checksum. It is written under another name and renamed when it is complete.
+3. **Finding it:** at the start the server reads only the heads. A request goes to the place that has most of its tokens, in memory or on the disk. In memory wins if both have the same.
+4. **Writing in pieces** between the steps, so that other answers go on.
+
+## Risks
+
+- **The files hold the conversations.** The tokens are the text itself. So it is off by default, only the user can read the files, and the README has to say where they are and how to delete them.
+- **Old files with a new program.** In [F013](/features/f013-drafting), step 4 changed the last bits of the numbers. A file from before would still work, but the answer would be that of neither version. So each change of the arithmetic needs a new version number, and somebody has to remember it.
+- **The checksum takes longer than the loading.** SHA-256 makes 3 GB per second here. A simpler one would find a damaged file too. That is open.
+- **Memory while loading.** The bytes are in memory twice for a moment, up to 3 GB more, if the file is not read directly into the array.
+
+## Steps
+
+1. Save and load a point in the library, with a check that compares bytes, and damaged files.
+2. The files of the server, with the limit, and saving when it stops.
+3. Saving when a conversation is freed or not used, in pieces.
+4. OpenCode with a restart in the middle of a session, in the sandbox of F010.
+
+## Not part of this
+
+Saving conversations of `chat`, and going on with them on another computer.
