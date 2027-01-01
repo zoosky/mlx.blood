@@ -27,7 +27,8 @@ pub fn agreeing(a: [u32], b: [u32]) -> u64 {
     i
 }
 
-priv fn Session.now(mut c: Session, logits: Option<Arr>) needs { Mlx } {
+/// Takes new logits, and frees the old ones.
+pub fn Session.now(mut c: Session, logits: Option<Arr>) needs { Mlx } {
     if c.logits is .Some(a) { a.free() }
     c.logits = logits
 }

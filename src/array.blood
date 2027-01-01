@@ -8,6 +8,7 @@ pub extern service Mlx {
     priv fn mp_error(mut buf: [u8]) -> u64 = "mp_error";
     priv fn mp_open() -> i32 = "mp_open";
     priv fn mp_device(mut buf: [u8]) -> u64 = "mp_device";
+    priv fn mp_version(mut buf: [u8]) -> u64 = "mp_version";
     priv fn mp_memory(what: u32) -> u64 = "mp_memory";
     priv fn mp_cache_limit(bytes: u64) = "mp_cache_limit";
     priv fn mp_mark() -> u64 = "mp_mark";
@@ -76,6 +77,11 @@ pub fn mlx_open() needs { Mlx } fails { MlxError } {
 pub fn mlx_device() -> str needs { Mlx } {
     let raw: [u8; 256] = [0; 256]
     let n = Mlx.mp_device(mut raw)
+    std.text.from_utf8_slice(raw[0..n]) catch { std.Malformed { .. } => "?" }
+}
+pub fn mlx_version() -> str needs { Mlx } {
+    let raw: [u8; 256] = [0; 256]
+    let n = Mlx.mp_version(mut raw)
     std.text.from_utf8_slice(raw[0..n]) catch { std.Malformed { .. } => "?" }
 }
 pub fn mlx_active() -> u64 needs { Mlx } { Mlx.mp_memory(0) }

@@ -2,7 +2,7 @@
 title: "Conversations on disk"
 uid: 01a2d21a-da4c-75b8-aaa3-a1879eb97eac
 alias: "f014"
-state: "proposed"
+state: "in_progress"
 priority: "medium"
 complexity: "medium"
 epic: "e001"
@@ -22,7 +22,7 @@ acceptance:
     done: false
   - text: "While a conversation is saved, another answer pauses for at most 0.2 s at a time."
     done: false
-file_refs: ["src/session.blood", "src/shelf.blood", "src/model.blood", "src/attn.blood", "src/draft.blood", "src/mlx_shim.c", "server/engine.blood", "server/main.blood"]
+file_refs: ["src/saved.blood", "src/saved_tests.blood", "src/check.blood", "src/session.blood", "src/shelf.blood", "src/model.blood", "src/attn.blood", "src/draft.blood", "src/mlx_shim.c", "server/engine.blood", "server/main.blood"]
 related: ["e001", "f005", "f006", "f009", "f011", "f013"]
 ---
 
@@ -75,20 +75,39 @@ The kept beginnings are saved in the same way. Older points are not.
 ## Design
 
 1. **`--keep DIR`** turns it on, and `--keep-limit GB` sets the most for all files. The files that were not used for the longest time go first. Without `--keep`, nothing is written.
-2. **One file for each conversation**, with a head: format, model, the version of the arithmetic, MLX, with or without the drafter, the tokens, and the checksum. It is written under another name and renamed when it is complete.
+2. **One file for each conversation**, with a head: the format, the [mark](/glossary/terms/g013-mark) of the model, the tokens, and a checksum. It is written under another name and renamed when it is complete.
 3. **Finding it:** at the start the server reads only the heads. A request goes to the place that has most of its tokens, in memory or on the disk. In memory wins if both have the same.
 4. **Writing in pieces** between the steps, so that other answers go on.
 
 ## Risks
 
 - **The files hold the conversations.** The tokens are the text itself. So it is off by default, only the user can read the files, and the README has to say where they are and how to delete them.
-- **Old files with a new program.** In [F013](/features/f013-drafting), step 4 changed the last bits of the numbers. A file from before would still work, but the answer would be that of neither version. So each change of the arithmetic needs a new version number, and somebody has to remember it.
-- **The checksum takes longer than the loading.** SHA-256 makes 3 GB per second here. A simpler one would find a damaged file too. That is open.
-- **Memory while loading.** The bytes are in memory twice for a moment, up to 3 GB more, if the file is not read directly into the array.
+- **Old files with a new program.** In [F013](/features/f013-drafting), step 4 changed the last bits of the numbers. A file from before would still work, but the answer would be that of neither version. So each file has the mark of the model, see step 1.
+- **The checksum.** SHA-256 makes 3 GB per second here, and would take longer than the loading. Step 1 uses XXH64, which finds damage, but not somebody who changes a file on purpose.
+- **Memory while loading.** The bytes are in memory twice for a moment, up to 3 GB more. Step 1 reads one array after another, so it is only the largest one, 166 MB at 81,000 tokens.
+
+## Results of step 1
+
+`src/saved.blood` writes the last point of a conversation to a file, and goes on from it. Nothing uses it yet but the checks. Measured on 2027-01-01:
+
+| Tokens | File | Write | Load, with the checksum |
+| --- | --- | --- | --- |
+| 6,190 | 0.37 GB | 0.12 to 0.21 s | 0.10 to 0.12 s |
+| 40,410 | 1.5 GB | 0.45 to 0.71 s | 0.45 to 0.46 s |
+| 80,972 | 2.8 GB | 0.83 to 1.2 s | 0.84 to 0.85 s |
+
+These are 3 rounds each in the code of the library, with made-up numbers and no context of the drafter, on the second SSD. The files had just been written, so macOS may have had them in memory. After a restart of the Mac, loading can take longer. To read only the head takes under 1 ms.
+
+- **The same bytes.** `check` saves a conversation that has gone on since its point, loads it, and reads 1,323 tokens more. All logits equal those of the conversation that never left the memory, at 700 and at 1,100 tokens. With the drafter, the guesses of 20 steps are the same too.
+- **The mark.** The page first had a version number here, which somebody has to remember. Now the program reads 100 fixed tokens and one more, and takes a checksum of the logits and of the version of MLX. It changes with the weights and the arithmetic by itself. It takes 0.2 s, or 1 s when it is the first thing that the program computes. It does not see a change that matters only in longer texts.
+- **Files that are not used.** A unit test cuts a file at 7 places, adds a byte, and changes one bit at 16 places. Each one is refused, and the conversation in memory stays as it was.
+- **Do the checks find mistakes?** 4 wrong versions were made on purpose: another input of a convolution, a window of 1,022 tokens, a wrong position for the context of the drafter, and a row less of it. The unit tests find 3 of them, one only after they were improved, and the model check finds the window.
+
+The model check takes 132 s with the drafter, and 14 s of that are new.
 
 ## Steps
 
-1. Save and load a point in the library, with a check that compares bytes, and damaged files.
+1. **Done.** Save and load a point in the library, with a check that compares bytes, and damaged files.
 2. The files of the server, with the limit, and saving when it stops.
 3. Saving when a conversation is freed or not used, in pieces.
 4. OpenCode with a restart in the middle of a session, in the sandbox of F010.

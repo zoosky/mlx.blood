@@ -20,7 +20,7 @@ blood build mlx_server.main --release -o mlx-blood-server
 ./mlx-blood chat $M "Question"      # answer on stdout, thinking and times on stderr
 ./mlx-blood bridge                  # needs no model
 blood test                          # needs the GPU, no model
-./mlx-blood check $M                # the whole model against stored results, 40 seconds; M is the snapshot directory
+./mlx-blood check $M                # the whole model against stored results, 2 minutes; M is the snapshot directory
 work/ref/bin/python check/server.py $M   # the server from outside, see check/README.md
 cd specs && accent validate         # after changes to the specs
 cd specs && accent serve            # https://127.0.0.1:4431

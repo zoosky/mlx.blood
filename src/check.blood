@@ -177,6 +177,74 @@ priv fn check_points(m: Model, ids: [u32]) needs { Mlx, std.sys.Fs, std.sys.Stdi
     say("ok     points: going on from ${marks[0]} and ${marks[1]} tokens gives the same numbers again")?
 }
 
+/// The guesses of the drafter and the drawn tokens of 20 steps after `id`.
+priv fn guess_on(m: Model, mut c: Session, id: u32) -> Vec<Vec<u32>> needs { Mlx, std.sys.Fs } fails { MlxError } {
+    let text = Guesser.new(false)
+    let by = Sampler.new(1.0f32, 1.0f32, 5)
+    let out: Vec<Vec<u32>> = []
+    let last = id
+    for _i in 0u64..20 {
+        let ids: Vec<u32> = [last]
+        for x in c.guesses(m, text, by, last, 100, NO_RANK, NO_RANK)? { ids.push(x) }
+        out.push(ids.clone())
+        for x in c.attempt(m, ids, mut by)? { last = x }
+    }
+    out
+}
+
+/// A conversation from a file must go on with the same bytes as the one that was saved, also when that has gone on since, and must give the
+/// drafter the same context. Both sides of the window of 1,023 tokens are checked.
+priv fn check_saved(m: Model, ids: [u32]) needs { Mlx, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio } fails { MlxError } {
+    let path = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "mlx-blood-check-${random_seed()?}.talk")
+    defer { let _ = try std.sys.Fs.remove(path) }
+    let from = std.perf.now_ns()
+    let mark = m.mark()?
+    let took = ms(from, std.perf.now_ns())
+    if m.mark()? != mark { fail MlxError { message: "the mark of the model is not the same twice" } }
+    let before = mlx_active()
+    let sizes: [u64; 6] = [1, 9, 500, 512, 1, 300]
+    for lead in [[512u64, 188].to_vec(), [512u64, 512, 76].to_vec()] {
+        let c = Session.new(1)
+        let _ = read_on(m, mut c, ids, lead)?
+        c.save()?
+        let n = c.ids.len()
+        let ask = c.ids.clone()
+        ask.push(ids[0])
+        let known = read_on(m, mut c, ids, sizes)?
+        // The conversation is ahead of its point now.
+        let size = c.store(path, mark)?
+        let guessed: Vec<Vec<u32>> = []
+        if m.draft is .Some(_) {
+            if c.start(ask)? != n { fail MlxError { message: "the point that was saved is not there" } }
+            guessed = guess_on(m, mut c, ids[0])?
+        }
+        c.clear()
+        for a in c.s.held() { a.free() }
+        let d = Session.new(1)
+        let begun = std.perf.now_ns()
+        d.load(Saved.open(path, mark)?, true)?
+        let loaded = ms(begun, std.perf.now_ns())
+        let real = mlx_active() - std.num.min(before, mlx_active())
+        if real > d.bytes() + 30_000_000 || d.bytes() > real + 30_000_000 { fail MlxError { message: "a loaded conversation counts ${d.bytes() / 1_000_000} MB, and MLX has ${real / 1_000_000}" } }
+        for way in ["from a file", "back at the place of the file"] {
+            if d.start(ask)? != n { fail MlxError { message: "the tokens of the file were not found" } }
+            if read_on(m, mut d, ids, sizes)? != known { fail MlxError { message: "going on $way after $n tokens gives other numbers" } }
+        }
+        if m.draft is .Some(_) {
+            d.load(Saved.open(path, mark)?, true)?
+            if guess_on(m, mut d, ids[0])? != guessed { fail MlxError { message: "after loading, the drafter guesses something else" } }
+            let some: u64 = 0
+            for x in guessed { some += x.len() - 1 }
+            if some < 10 { fail MlxError { message: "the drafter made only $some guesses, which checks nothing" } }
+        }
+        d.clear()
+        for a in d.s.held() { a.free() }
+        if mlx_active() > before + 50_000_000 { fail MlxError { message: "the files left ${(mlx_active() - before) / 1_000_000} MB" } }
+        say("ok     files: going on from $n tokens in ${size / 1_000_000} MB gives the same numbers, loaded in ${std.f64.round(loaded)} ms")?
+    }
+    say("ok     files: the mark of the model takes ${std.f64.round(took)} ms")?
+}
+
 /// Every token must have the same logits in steps of 1 to FEW tokens, to the last bit, because drafting relies on it. The tokens go past the
 /// window of 1,023, and past the end of the first buffers.
 priv fn check_steps(m: Model, ids: [u32]) needs { Mlx, std.sys.Fs, std.sys.Stdio } fails { MlxError } {
@@ -371,7 +439,7 @@ priv fn check_talks(m: Model, ids: [u32]) needs { Mlx, std.sys.Fs, std.sys.Stdio
     say("ok     conversations: two that take turns give the same numbers as each alone")?
 }
 
-pub fn check_model(dir: str, from: str, drafter: str) needs { Mlx, std.sys.Fs, std.sys.Stdio } fails { MlxError } {
+pub fn check_model(dir: str, from: str, drafter: str) needs { Mlx, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio } fails { MlxError } {
     let texts = read_texts("$from/reference.bin")?
     check_texts(dir, "$from/texts.json")?
     bridge()?
@@ -399,6 +467,7 @@ pub fn check_model(dir: str, from: str, drafter: str) needs { Mlx, std.sys.Fs, s
     if m.draft is .Some(_) { check_drafter(m, long[0].ids)? }
     check_points(m, long[0].ids)?
     check_talks(m, long[0].ids)?
+    check_saved(m, long[0].ids)?
     say("peak ${mlx_peak() / 1_000_000} MB")?
     if bad > 0 { fail MlxError { message: "$bad of 6 comparisons are above their limit" } }
     say("all checks pass")?

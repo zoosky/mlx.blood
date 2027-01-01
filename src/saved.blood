@@ -1,0 +1,206 @@
+/// A conversation in a file, to go on from it after a restart. The file has the last point, because the next request agrees with the
+/// conversation up to there, and not with the answer after it.
+///
+/// It has 8 words of 64 bits, which are SIGN, FORMAT, the mark of the model, the number of tokens, the rows of the drafter's context, the
+/// position of the first of them, a zero, and a checksum of all that and the tokens. The tokens, the arrays of `pieces`, and a checksum of those
+/// follow. So the number of tokens and that of rows tell the length of the file. The checksums find damage, and not somebody who changes a file on purpose.
+namespace mlx
+
+/// "mlxblood" in a file.
+priv const SIGN: u64 = 0x646f_6f6c_6278_6c6d
+/// To raise when `pieces` or the head change.
+priv const FORMAT: u64 = 1
+priv const HEAD: u64 = 64
+/// More tokens than any conversation has, so that the sizes below cannot overflow.
+priv const MANY: u64 = 1_000_000
+
+priv struct Piece { shape: Vec<i32>, dtype: u32, bytes: u64 }
+priv fn Piece.new(shape: [i32], dtype: u32) -> Piece {
+    let n: u64 = if dtype == F32 { 4 } else { 2 }
+    for d in shape { n *= d.to_u64() }
+    Piece { shape: shape.to_vec(), dtype, bytes: n }
+}
+/// The arrays of a point at `pos`: keys, values, and the inputs of the 4 convolutions of each visit, `rows` of the context, and the logits.
+priv fn pieces(pos: u64, rows: u64) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    for v in 0u64..VISITS {
+        let n = (if visit_layer(v) % 6 == 5 { pos } else { std.num.min(pos, 1023) }).to_i32()
+        out.push(Piece.new([n, 8, 128], BF16))
+        out.push(Piece.new([n, 8, 128], BF16))
+        out.push(Piece.new([3, 1024], BF16))
+        out.push(Piece.new([3, 1024], BF16))
+        out.push(Piece.new([3, 2304], BF16))
+        out.push(Piece.new([3, 2304], F32))
+    }
+    if rows > 0 { out.push(Piece.new([rows.to_i32(), KV], BF16)) }
+    out.push(Piece.new([1, VOCAB], F32))
+    out
+}
+priv fn length(pos: u64, rows: u64) -> u64 {
+    let n = HEAD + 4 * pos + 8
+    for x in pieces(pos, rows) { n += x.bytes }
+    n
+}
+priv fn word64(b: [u8], i: u64) -> u64 { word(b, 2 * i).to_u64() | (word(b, 2 * i + 1).to_u64() << 32) }
+
+/// The arrays of `pieces` for the last point of a conversation. They are views, which `mlx_release` frees.
+priv fn Session.arrays(c: Session, rows: u64) -> Vec<Arr> needs { Mlx } {
+    let at = c.places[c.places.len() - 1]
+    let out: Vec<Arr> = []
+    for v in 0u64..VISITS {
+        let p = at.point.mem[v]
+        // The point has no rows of a FULL layer, because those of the conversation stay as they are.
+        let m = if visit_layer(v) % 6 == 5 { c.s.mem[v] } else { p }
+        out.push(m.k.slice([0, 0, 0, p.used, 8, 128]))
+        out.push(m.v.slice([0, 0, 0, p.used, 8, 128]))
+        out.push(p.hk.slice([0, 0, 3, 1024]))
+        out.push(p.hv.slice([0, 0, 3, 1024]))
+        out.push(p.ha.slice([0, 0, 3, 2304]))
+        out.push(p.hm.slice([0, 0, 3, 2304]))
+    }
+    if rows > 0 { if c.s.context is .Some(now) {
+        let x = now
+        x.back(at.point.pos)
+        out.push(x.rows.slice([x.used - rows.to_i32(), 0, x.used, KV]))
+    } }
+    out.push(at.logits.to(F32).reshape([1, VOCAB]))
+    out
+}
+
+/// Writes the last point to a file that only the user can read, and returns its bytes, or 0 when there is no point. `mark` is that of
+/// `Model.mark`. The file gets its name when it is complete, so that a crash leaves no half of one under it.
+pub fn Session.store(c: Session, path: str, mark: u64) -> u64 needs { Mlx, std.sys.Fs } fails { MlxError } {
+    if c.places.is_empty() { return 0 }
+    if c.s.plain { fail MlxError { message: "a conversation in plain mode cannot be saved" } }
+    let pos = c.places[c.places.len() - 1].point.pos
+    let rows: u64 = 0
+    let first: u64 = 0
+    if c.s.context is .Some(now) {
+        let x = now
+        x.back(pos)
+        rows = std.num.min(x.used, STAY).to_u64()
+        first = x.first + x.used.to_u64() - rows
+    }
+    let head = std.bytes.Bytes.new()
+    for x in [SIGN, FORMAT, mark, pos, rows, first, 0u64] { head.push_u64_le(x) }
+    let ids = std.bytes.Bytes.new()
+    for id in c.ids[0..pos] { ids.push_u32_le(id) }
+    head.push_u64_le(std.hash.xxh64(ids, std.hash.xxh64(head, 0)))
+    let part = "$path.part"
+    let n = length(pos, rows)
+    let pool = mlx_mark()
+    let done = try c.write_part(part, path, head, ids, rows, pos)
+    mlx_release(pool)
+    if done is .Err(_) { let _ = try std.sys.Fs.remove(part) }
+    done?
+    n
+}
+priv fn Session.write_part(c: Session, part: str, path: str, head: [u8], ids: [u8], rows: u64, pos: u64) needs { Mlx, std.sys.Fs } fails { MlxError } {
+    try {
+        if std.sys.Fs.exists(part)? { std.sys.Fs.remove(part)? }
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(part), .CreateNew, 0o600)?
+        let r = try c.write_to(fd, path, head, ids, rows, pos)
+        std.sys.Fs.close_quiet(move fd)
+        r?
+        std.sys.Fs.rename(part, path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail bad("cannot write $path: $kind"),
+        MlxError { message } => fail MlxError { message },
+    }
+}
+priv fn append(fd: std.os.Fd, path: str, b: [u8]) needs { std.sys.Fs } fails { MlxError } {
+    std.sys.Fs.write_all(fd, b) catch { std.sys.IoError { kind, .. } => fail bad("cannot write $path: $kind") }
+}
+priv fn Session.write_to(c: Session, fd: std.os.Fd, path: str, head: [u8], ids: [u8], rows: u64, pos: u64) needs { Mlx, std.sys.Fs } fails { MlxError } {
+    append(fd, path, head)?
+    append(fd, path, ids)?
+    let sum: u64 = 0
+    let all = pieces(pos, rows)
+    let arrays = c.arrays(rows)
+    for i in 0u64..all.len() {
+        let b = arrays[i].bytes(all[i].bytes, 1)?
+        sum = std.hash.xxh64(b, sum)
+        append(fd, path, b)?
+    }
+    let end = std.bytes.Bytes.new()
+    end.push_u64_le(sum)
+    append(fd, path, end)?
+}
+
+/// The head of a file, which is enough to know whether a request can go on from it.
+pub struct Saved { pub path: str, pub ids: Vec<u32>, rows: u64, first: u64 }
+
+/// Reads the head. Fails when the file is damaged, has another length than its head tells, or is from a model with another mark.
+pub fn Saved.open(path: str, mark: u64) -> Saved needs { std.sys.Fs } fails { MlxError } {
+    let size = file_size(path)?
+    if size < HEAD { fail bad("$path is too short") }
+    let head = read_part(path, 0, HEAD)?
+    if word64(head, 0) != SIGN || word64(head, 1) != FORMAT { fail bad("$path is not a conversation of this version") }
+    let pos = word64(head, 3)
+    let rows = word64(head, 4)
+    if pos == 0 || pos > MANY || rows > STAY.to_u64() || size != length(pos, rows) { fail bad("$path has a wrong length") }
+    let ids = read_part(path, HEAD, 4 * pos)?
+    if word64(head, 7) != std.hash.xxh64(ids, std.hash.xxh64(head[0..HEAD - 8], 0)) { fail bad("$path is damaged") }
+    if word64(head, 2) != mark { fail bad("$path is from another model or version") }
+    Saved { path: path.clone(), ids: [word(ids, i) for i in 0u64..pos], rows, first: word64(head, 5) }
+}
+
+/// Forgets the conversation, and goes on from the file. Then the numbers are those of a conversation that went back to the point. When this fails,
+/// the conversation is as before. Without a `draft`, the context is left out.
+pub fn Session.load(mut c: Session, f: Saved, draft: bool) needs { Mlx, std.sys.Fs } fails { MlxError } {
+    let pool = mlx_mark()
+    let got = try load_pieces(f, draft)
+    mlx_release(pool)
+    let (s, logits) = got?
+    c.clear()
+    for a in c.s.held() { a.free() }
+    c.s = s
+    c.ids = f.ids.clone()
+    c.now(.Some(logits))
+    // A request that asks the same again, or something else after it, has to come back to here.
+    c.save()?
+}
+priv fn load_pieces(f: Saved, draft: bool) -> (Stream, Arr) needs { Mlx, std.sys.Fs } fails { MlxError } {
+    let pos = f.ids.len()
+    let at = HEAD + 4 * pos
+    let sum: u64 = 0
+    let a: Vec<Arr> = []
+    for x in pieces(pos, f.rows) {
+        let b = read_part(f.path, at, x.bytes)?
+        sum = std.hash.xxh64(b, sum)
+        at += x.bytes
+        a.push(Arr.of_bytes(b, x.shape, x.dtype))
+    }
+    if word64(read_part(f.path, at, 8)?, 0) != sum { fail bad("${f.path} is damaged") }
+    let mem: Vec<Memory> = []
+    for v in 0u64..VISITS {
+        let i = 6 * v
+        let n = (if visit_layer(v) % 6 == 5 { pos } else { std.num.min(pos, 1023) }).to_i32()
+        // Without room, the next step makes new buffers.
+        mem.push(Memory { open: false, used: n, room: n, k: a[i], v: a[i + 1], hk: a[i + 2], hv: a[i + 3], ha: a[i + 4], hm: a[i + 5] })
+    }
+    let context: Option<Context> = .None
+    if draft && f.rows > 0 {
+        let x = Context.new(f.first)
+        x.rows = x.rows.put(a[6 * VISITS], 0)
+        x.used = f.rows.to_i32()
+        context = .Some(x)
+    }
+    let s = Stream { pos, plain: false, mem, context, taps: .None, tracing: false, trace: [] }
+    s.settle([])?
+    (s, a[a.len() - 1].keep())
+}
+
+/// A number that changes with the weights, with MLX, and with the arithmetic of this program, so that files from before are not used: a
+/// checksum of the logits after 100 tokens and after one more. It does not see a change that matters only in longer texts.
+pub fn Model.mark(m: Model) -> u64 needs { Mlx, std.sys.Fs } fails { MlxError } {
+    let c = Session.new(0)
+    let sum = std.hash.xxh64(std.bytes.of_str(mlx_version()), 0)
+    for n in [100u64, 1] {
+        c.read(m, [((c.ids.len() + i) * 7919 % 199_998).to_u32() for i in 0u64..n])?
+        sum = std.hash.xxh64((c.logits ?? fail bad("a step gave no logits")).bytes(VOCAB.to_u64(), 4)?, sum)
+    }
+    c.clear()
+    for a in c.s.held() { a.free() }
+    sum
+}

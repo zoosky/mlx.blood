@@ -13,7 +13,7 @@
 ///   mlx-blood bridge       gate 1: a matrix product on the GPU against the CPU
 ///   mlx-blood decode DIR   gate 2: expert matrices that MLX decodes, against a decoder on the CPU
 ///   mlx-blood check DIR [FROM [DRAFTER]]
-///                      all of the checks that need no other program, in less than a minute, see check.blood. FROM is the directory of the
+///                      all of the checks that need no other program, in about 2 minutes, see check.blood. FROM is the directory of the
 ///                      stored results, which is check unless it is given.
 ///   mlx-blood compare DIR FILE [plain]
 ///                      the difference from the reference in FILE, which has the format of check/reference.bin, by position

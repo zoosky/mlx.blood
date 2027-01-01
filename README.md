@@ -14,7 +14,7 @@ blood build mlx_cli.main --release -o mlx-blood
 blood build mlx_server.main --release -o mlx-blood-server
 ./mlx-blood bridge    # a matrix product on the GPU against the CPU
 blood test            # needs the GPU, but no model
-./mlx-blood check $M  # the whole model against stored results of the reference, in less than a minute. M is explained below
+./mlx-blood check $M  # the whole model against stored results of the reference, in about 2 minutes. M is explained below
 ```
 
 `src/package.blood` expects Homebrew in `/opt/homebrew`.

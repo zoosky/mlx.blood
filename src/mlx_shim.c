@@ -68,6 +68,17 @@ size_t mp_device(uint8_t *buf, size_t len) {
     mlx_device_free(d);
     return n;
 }
+size_t mp_version(uint8_t *buf, size_t len) {
+    mlx_string s = mlx_string_new();
+    size_t n = 0;
+    if (!mlx_version(&s)) {
+        n = strlen(mlx_string_data(s));
+        if (n > len) n = len;
+        memcpy(buf, mlx_string_data(s), n);
+    }
+    mlx_string_free(s);
+    return n;
+}
 // 0 active, 1 peak, 2 cached bytes.
 uint64_t mp_memory(uint32_t what) {
     size_t n = 0;

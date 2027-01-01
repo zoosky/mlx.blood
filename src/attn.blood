@@ -58,7 +58,7 @@ pub fn Memory.take_back(mut m: Memory, t: i32, kept: i32) needs { Mlx } {
 priv const SPARE: i32 = 1024
 
 /// Adds the keys and values of a step. When there is no room, the rows that are still needed go into new buffers.
-priv fn Memory.add(mut m: Memory, k: Arr, v: Arr, full: bool, t: i32) needs { Mlx } {
+pub fn Memory.add(mut m: Memory, k: Arr, v: Arr, full: bool, t: i32) needs { Mlx } {
     if m.used + t <= m.room {
         m.k = m.k.put(k, m.used)
         m.v = m.v.put(v, m.used)
