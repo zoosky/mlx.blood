@@ -55,7 +55,7 @@ hf download incoai/Inkling-2-Mini-DFlash2            # shows the folder, D below
 ./mlx-blood-server $M --draft $D
 ```
 
-On an M3 Ultra, the answers of a coding agent came at 85 tokens per second instead of 39, and prose at 59 instead of 43. The answers were the same.
+On an M3 Ultra, the answers of a coding agent came at 91 tokens per second instead of 41, and prose at 64 instead of 45. The answers were the same.
 
 ## Server
 

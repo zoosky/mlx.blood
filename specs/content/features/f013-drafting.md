@@ -122,19 +122,16 @@ Steps of more than 8 tokens, which read a prompt, are as before and still differ
 | Of the agent | 2,799 | 2,032 | 1.38 |
 | Prose | 598 | 571 | 1.05 |
 
-The speed, for the first 120 tokens of an answer. Each is the best of 4 runs, in turns:
+The speed on a quiet Mac, measured on 2027-01-01 with the program after step 4, 15 requests in 2 runs each:
 
-| Answer | Steps | With guesses | Without |
+| Answers | With copied guesses | Without | Tokens per step |
 | --- | --- | --- | --- |
-| Agent, "tests" | 62 | 60.5 per second | 38.9 |
-| Agent, "rename" | 95 | 42.0 | 39.1 |
-| Agent, "report" | 94 | 39.5 | 38.2 |
-| Prose, a story | 109 | 37.5 | 30.9 |
-| Prose, a bicycle | 113 | 41.5 | 37.8 |
+| 13 of the agent | 49.5 and 49.5 per second | 41.1 and 41.2 | 1.30 |
+| 2 for prose | 45.6 and 45.6 | 44.5 and 44.7 | 1.04 |
 
-**These times are not reliable.** A build kept the load of the Mac at about 40, and runs of the same answer differed by up to a factor of 2. They have to be measured again on a quiet computer. The numbers of steps do not depend on the load. Without guesses, the program was at 42.9 and 42.6 tokens per second for the prose, and the one before this feature at 43.6 and 43.3.
+So copying makes the agent 1.2 times as fast, and prose 1.02 times. No answer became slower. The first times of this step were taken during a build and differed by up to a factor of 2, so they are not kept here.
 
-Copying alone will hardly reach the 1.4 times of the acceptance criteria, because a step with guesses takes longer. That is for the drafter.
+Copying alone does not reach the 1.4 times of the acceptance criteria. That is for the drafter.
 
 ## Step 3: the drafter DFlash2
 
@@ -159,7 +156,7 @@ Copying alone will hardly reach the 1.4 times of the acceptance criteria, becaus
 | 13 of the agent, 2,252 tokens | 39.0 per second | 85.1 | 3.67 |
 | 2 for prose, 598 tokens | 43.3 | 58.6 | 2.03 |
 
-The two ways ran one after the other, while builds used the Mac now and then.
+The two ways ran one after the other, while builds used the Mac now and then. The times on a quiet Mac are in step 4.
 
 **Checks:** `./mlx-blood check $M check DIR` runs everything with the drafter. It also wants the same answer with and without it, after going back, and in a copy, enough right guesses, and no memory left behind. The last one found a real fault: a handle was kept twice, so that every round left 84 MB behind, and the peak was 89 GB. It is 23.3 GB now, against 21.9 without the drafter. All parts of `check/server.py` and `check/terminal.py` pass with copying and with the drafter. The model check compares the drafter only from token 1,294 to 1,413, so not past its 2,040 tokens. The 13 agent requests in the table above are all longer than that, and their answers were compared.
 
@@ -209,14 +206,17 @@ These are the fastest of 8 rounds, in turns. **The gain is smaller than the repe
 
 **More guesses.** A further token takes 0.12 of the time of a single one now, and `worth` counted 0.2. With the measured times it checks more guesses: 3.79 tokens per step instead of 3.66 for the agent, and 2.15 instead of 2.02 for prose.
 
-**Whole answers**, the 15 requests of step 3 with the drafter, in the order before, after, after, before:
+**Whole answers**, the 15 requests of step 3 with the drafter, in the order before, after, after, before, on a quiet Mac with an idle Ollama:
 
-| Answers | Before | After |
-| --- | --- | --- |
-| 13 of the agent | 50.9 and 53.0 per second | 53.5 and 55.4 |
-| 2 for prose | 37.5 and 37.0 | 33.2 and 38.7 |
+| Answers | Before | After | After, without guesses |
+| --- | --- | --- | --- |
+| 13 of the agent | 86.0 and 86.4 per second | 90.5 and 90.8 | 41.1 and 41.2 |
+| 10 of them, with the same text before and after | 89.3 and 89.7 | 94.5 and 95.0 | 41.0 and 41.1 |
+| 2 for prose | 60.9 and 61.2 | 63.9 and 64.0 | 44.5 and 44.7 |
 
-Ollama used the same GPU the whole time, so these speeds are far too low, and for prose the noise is larger than the gain. The agent was about 5% faster. **This has to be measured again on a quiet Mac.** All 15 answers were the same with and without the drafter. 10 of the 15 were the same as before step 4: the function adds up in another order than MLX, so the last bits changed, and with them some answers.
+**Step 4 makes the agent 5 to 6% faster, and the drafter makes it 2.2 times as fast as without guesses.** Prose is at 1.4 times. Both prose texts changed with step 4, so its gain of 5% compares different texts, and there are only 2.
+
+All 15 answers were the same with and without the drafter. 10 of the 15 were the same as before step 4: the function adds up in another order than MLX, so the last bits changed, and with them some answers.
 
 **Checks:** a unit test compares the function with `gather_qmm` of MLX in both formats, for 1 to 8 tokens, and wants the same bytes for any number of tokens. The model check passes with the same limits as before.
 

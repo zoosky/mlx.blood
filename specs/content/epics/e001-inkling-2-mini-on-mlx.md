@@ -10,7 +10,7 @@ related: ["f001", "f002", "f003", "f004", "f005", "f006", "f007", "f008", "f009"
 
 ## Problem
 
-Inkling 2 Mini runs in llama.blood only on NVIDIA GPUs. mlx.blood runs it on a Mac at about 45 tokens per second, and with a drafter at 60 to 85.
+Inkling 2 Mini runs in llama.blood only on NVIDIA GPUs. mlx.blood runs it on a Mac at about 45 tokens per second, and with a drafter at 64 to 91.
 
 ## Target
 
