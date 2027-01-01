@@ -1,6 +1,6 @@
 /// The mixture of experts: 8 of 128 experts per token. An expert is W2 * act(W13 * x), with gate and up channels in turn. The packed
-/// products are those of MLX, and what stands between them are Metal functions, which follow moe.cu of llama.blood. experts_tests.blood
-/// has the same formulas as array operations.
+/// products are those of MLX, or for a few tokens a Metal function of ours that reads an expert once for all of them. What stands between
+/// them are Metal functions too, which follow moe.cu of llama.blood. experts_tests.blood has the same formulas as array operations.
 namespace mlx
 
 /// The packed matrices of all experts. In NVFP4 a product is multiplied with amax / den of its expert.
@@ -108,6 +108,79 @@ pub fn Order.product(o: Order, e: Expert, fp8: bool, x: Arr, each: bool) -> Arr 
     gather_qmm(x.take(from, 0), e.code, e.scale, o.id, fp8, true).take(o.back, 0)
 }
 
+/// Decodes 4 numbers at once: a half has the same fields, so only the bits move, and FULL undoes the other exponent.
+priv const CODES: str = r#"
+#if FP8
+constant constexpr float FULL = 1.0f;
+typedef uint Pack;
+inline float4 numbers(uint p) { ushort4 b = ushort4(as_type<uchar4>(p)); return float4(as_type<half4>(ushort4((b & 127) << 7 | (b & 128) << 8))) * 256.0f; }
+inline float scale_of(uchar s) { return as_type<float>(max(uint(s), 1u) << 23); }
+constant constexpr uint GROUP = 32;
+#else
+constant constexpr float FULL = 4194304.0f;
+typedef ushort Pack;
+inline float4 numbers(ushort p) { ushort4 b = ushort4(p, p >> 4, p >> 8, p >> 12); return float4(as_type<half4>(ushort4((b & 7) << 9 | (b & 8) << 12))); }
+inline float scale_of(uchar s) { return float(as_type<half>(ushort(ushort(s & 127) << 7 | ushort(s & 128) << 8))) * FULL; }
+constant constexpr uint GROUP = 16;
+#endif
+// The products of C of the 8 rows that a group has with the n inputs that want them, whose places are in `at`.
+template <uint n, uint C>
+inline void rows_of(const device Pack *w, const device uchar *size, const device float *x, device float *out, thread const uint *at, uint first, uint lane) {
+    const device float *from[n];
+    for (uint r = 0; r < n; r++) from[r] = x + size_t(EACH ? at[r] : at[r] / 8) * K + lane * 4;
+    float sum[C][n];
+    for (uint c = 0; c < C; c++) for (uint r = 0; r < n; r++) sum[c][r] = 0;
+    for (uint k = 0; k < K; k += 128) {
+        float4 a[C], b[n];
+        for (uint c = 0; c < C; c++) a[c] = numbers(w[c * (K / 4) + k / 4 + lane]) * scale_of(size[c * (K / GROUP) + (k + lane * 4) / GROUP]);
+        for (uint r = 0; r < n; r++) b[r] = *(const device float4 *)(from[r] + k);
+        for (uint c = 0; c < C; c++) for (uint r = 0; r < n; r++) sum[c][r] += dot(a[c], b[r]);
+    }
+    for (uint c = 0; c < C; c++) for (uint r = 0; r < n; r++) {
+        float all = simd_sum(sum[c][r]);
+        if (lane == 0) out[size_t(at[r]) * N + first + c] = all;
+    }
+}
+template <uint n>
+inline void shared_rows(const device Pack *w, const device uchar *size, const device float *x, device float *out, thread const uint *at, uint first, uint lane) {
+    // All 8 rows at once are faster for one input, and 4 and 4 for several.
+    constexpr uint P = n == 1 ? 8 : 4;
+    for (uint c = 0; c < C; c += P) rows_of<n, P>(w + c * (K / 4), size + c * (K / GROUP), x, out, at, first + c, lane);
+}
+"#
+/// x * W^T for the 8 choices of up to FEW tokens. The first choice of an expert reads its matrix for all of them.
+priv const FEW_EXPERTS: str = r#"
+    uint lane = thread_position_in_grid.x, y = thread_position_in_grid.y, choices = in1_shape[0] * 8;
+    uint mine = y / (N / C), first = y % (N / C) * C;
+    uint e = uint(in1[mine / 8 * 16 + mine % 8]);
+    uint2 same = 0;
+    for (uint h = 0; h < 2; h++) {
+        uint i = lane + 32 * h;
+        if (i < choices && uint(in1[i / 8 * 16 + i % 8]) == e) same[h] = 1u << lane;
+    }
+    same = simd_or(same);
+    uint at[8], n = 0;
+    for (uint h = 0; h < 2; h++) for (uint m = same[h]; m != 0 && n < 8; m &= m - 1) at[n++] = ctz(m) + 32 * h;
+    if (at[0] != mine) return;
+    const device Pack *w = (const device Pack *)in2 + (size_t(e) * N + first) * (K / 4);
+    const device uchar *size = in3 + (size_t(e) * N + first) * (K / GROUP);
+    switch (n) {
+        case 1: shared_rows<1>(w, size, in0, out, at, first, lane); break;
+        case 2: shared_rows<2>(w, size, in0, out, at, first, lane); break;
+        case 3: shared_rows<3>(w, size, in0, out, at, first, lane); break;
+        case 4: shared_rows<4>(w, size, in0, out, at, first, lane); break;
+        case 5: shared_rows<5>(w, size, in0, out, at, first, lane); break;
+        case 6: shared_rows<6>(w, size, in0, out, at, first, lane); break;
+        case 7: shared_rows<7>(w, size, in0, out, at, first, lane); break;
+        default: shared_rows<8>(w, size, in0, out, at, first, lane);
+    }
+"#
+/// The same as the products of `gather_qmm`, [8t, n], for matrices of [n, k]. x has a row for each token, or with `each` a row for each choice.
+pub fn Expert.few(e: Expert, fp8: bool, x: Arr, chosen: Arr, t: i32, k: i32, n: i32, each: bool) -> Arr needs { Mlx } {
+    let head = "#define FP8 ${if fp8 { 1i32 } else { 0i32 }}\nconstant constexpr uint K = $k, N = $n, C = 8;\nconstant constexpr bool EACH = $each;\n$CODES"
+    kernel("experts_${fp8}_${k}_${n}_$each", head, FEW_EXPERTS, [x, chosen, e.code, e.scale], [8 * t, n], [32, 8 * t * (n / 8), 32])
+}
+
 pub fn experts(l: Experts, x: Arr, t: i32, plain: bool) -> Arr needs { Mlx } {
     let chosen = route(if t <= FEW { few_product(x, l.router, 1, t, 2304, 128, false) } else { x.matmul(l.router) }, l.shift, t)
     let id = chosen.slice([0, 0, t, 8]).to(U32)
@@ -117,6 +190,7 @@ pub fn experts(l: Experts, x: Arr, t: i32, plain: bool) -> Arr needs { Mlx } {
     let shared: Option<Order> = if t >= SHARED { .Some(Order.of(id, t)) } else { .None }
     let up = match shared {
         .Some(o) => o.product(l.up, l.fp8, qx.reshape([t, 1, 2304]), false)
+        .None if t <= FEW => l.up.few(l.fp8, qx, chosen, t, 2304, 2304, false)
         .None => gather_qmm(qx, l.up.code, l.up.scale, id, l.fp8, false)
     }
     let y = l.up.activate(l.fp8, up, chosen, top, t)
@@ -124,6 +198,7 @@ pub fn experts(l: Experts, x: Arr, t: i32, plain: bool) -> Arr needs { Mlx } {
     let qy = if plain { y.reshape([t, 8, 1, 1152]) } else if l.fp8 { quant_mxfp8(y, 8 * t, 1152, [t, 8, 1, 1152]) } else { quant_nvfp4(y, most, 8 * t, 1152, [t, 8, 1, 1152]) }
     let down = match shared {
         .Some(o) => o.product(l.down, l.fp8, qy.reshape([8 * t, 1, 1152]), true)
+        .None if t <= FEW => l.down.few(l.fp8, qy, chosen, t, 1152, 2304, true)
         .None => gather_qmm(qy, l.down.code, l.down.scale, id, l.fp8, false)
     }
     l.down.gather(l.fp8, down, chosen, most, t)

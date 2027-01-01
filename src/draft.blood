@@ -201,7 +201,7 @@ pub fn Drafter.guess(d: Drafter, c: Context, base: Arr, head: Arr, last: u32, by
 }
 
 /// How many guesses to check, from the probability of each: the number that makes the most tokens per time, with a step of 1 + n tokens
-/// that takes 1 + n / 5 times as long as one token.
+/// that takes 1 + 0.12 n times as long as one token.
 pub fn worth(sure: [f32]) -> u64 {
     let best: u64 = 0
     let rate = 0.0f32
@@ -212,8 +212,8 @@ pub fn worth(sure: [f32]) -> u64 {
             all *= sure[n - 1]
             tokens += all
         }
-        // The time of the drafter is spent already, and counts a tenth.
-        let r = tokens / (1.1f32 + 0.2f32 * n.to_f32())
+        // The drafter takes 0.24 of the time of one token.
+        let r = tokens / (1.24f32 + 0.12f32 * n.to_f32())
         if r > rate {
             rate = r
             best = n

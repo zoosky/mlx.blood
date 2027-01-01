@@ -29,3 +29,4 @@ Chosen option: "Keep them packed", because MLX has both formats built in (`nvfp4
 * Good, because the model takes 21.2 GB and loads in 5 to 6 seconds.
 * Good, because the weights are not rounded a second time, as they are when expanded to bfloat16.
 * Bad, because MLX does not know the scale per expert of NVFP4. The code multiplies the product with it.
+* Since F013, steps of up to 8 tokens use a product of ours on the same packed weights, because MLX reads an expert again for each token there.

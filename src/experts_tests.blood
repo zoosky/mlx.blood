@@ -105,3 +105,48 @@ test "products in the order of the experts equal those in the order of the token
         }
     }
 }
+test "products that share the reading equal those of MLX, for any number of tokens" (seed: u64) {
+    provide { Mlx } {
+        mlx_open()?
+        let state = seed * 7919 + 17
+        for fp8 in [false, true] {
+            // 128 matrices of [32, 128].
+            let wide: u64 = if fp8 { 128 } else { 64 }
+            let codes: Vec<u8> = []
+            for _i in 0u64..128 * 32 * wide {
+                state = (state * 1103515245 + 12345) % 2147483648
+                codes.push((state / 65536 % 256).to_u8() & (if fp8 { 0xB7u8 } else { 0xFFu8 }))
+            }
+            let sizes: Vec<u8> = []
+            let groups: u64 = if fp8 { 4 } else { 8 }
+            for _i in 0u64..128 * 32 * groups {
+                state = (state * 1103515245 + 12345) % 2147483648
+                sizes.push((if fp8 { 120 + state / 65536 % 8 } else { 1 + state / 65536 % 120 }).to_u8())
+            }
+            let none = num(0.0f32)
+            let e = Expert { code: Arr.of_bytes(codes, [128, 32, wide.to_i32() / 4], U32), scale: Arr.of_bytes(sizes, [128, 32, groups.to_i32()], U8), amax: none, den: none }
+            // A strong shift, so that the tokens share many experts.
+            let all = route(noise(seed, [FEW, 128], 1.0f32), noise(seed + 1, [128], 0.3f32), FEW)
+            let x = noise(seed + 2, [FEW, 128], 3.0f32)
+            let y = noise(seed + 3, [8 * FEW, 128], 3.0f32)
+            let one: Vec<Vec<u8>> = []
+            for r in 0i32..FEW {
+                let c = all.slice([r, 0, r + 1, 16])
+                one.push(e.few(fp8, x.slice([r, 0, r + 1, 128]), c, 1, 128, 32, false).bytes(8 * 32, 4)?)
+                one.push(e.few(fp8, y.slice([8 * r, 0, 8 * r + 8, 128]), c, 1, 128, 32, true).bytes(8 * 32, 4)?)
+            }
+            for t in 1i32..=FEW {
+                let c = all.slice([0, 0, t, 16])
+                let id = c.slice([0, 0, t, 8]).to(U32)
+                let a = e.few(fp8, x.slice([0, 0, t, 128]), c, t, 128, 32, false)
+                let b = e.few(fp8, y.slice([0, 0, 8 * t, 128]), c, t, 128, 32, true)
+                assert gap(a, gather_qmm(x.slice([0, 0, t, 128]).reshape([t, 1, 1, 128]), e.code, e.scale, id, fp8, false).reshape([8 * t, 32]), 8 * t * 32)? < 2e-6f32
+                assert gap(b, gather_qmm(y.slice([0, 0, 8 * t, 128]).reshape([t, 8, 1, 128]), e.code, e.scale, id, fp8, false).reshape([8 * t, 32]), 8 * t * 32)? < 2e-6f32
+                for r in 0i32..t {
+                    assert a.slice([8 * r, 0, 8 * r + 8, 32]).bytes(8 * 32, 4)? == one[2 * r.to_u64()]
+                    assert b.slice([8 * r, 0, 8 * r + 8, 32]).bytes(8 * 32, 4)? == one[2 * r.to_u64() + 1]
+                }
+            }
+        }
+    }
+}

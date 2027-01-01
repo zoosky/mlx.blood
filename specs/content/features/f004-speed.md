@@ -182,7 +182,7 @@ The gain is small: 43.7 to 45.5 tokens per second against 40.7 to 44.5 for step 
 
 Until step 6 a prompt was read at about 300 tokens per second at every length. In a step of 256 tokens the GPU was busy for 824 ms, and about 720 ms of that were the packed products of the experts. Each of the 2,048 choices read its matrix on its own, 5.4 GB for one product of all choices. That is close to what the memory can deliver, so faster arithmetic would not have helped.
 
-Now a step of 64 tokens or more sorts its choices by expert. MLX then reads a matrix once for up to 16 rows (`sorted_indices` of `mlx_gather_qmm`). Shorter steps have too few choices per expert for that way of MLX and run as before, so the speed after the prompt does not change.
+Now a step of 64 tokens or more sorts its choices by expert. MLX then reads a matrix once for up to 16 rows (`sorted_indices` of `mlx_gather_qmm`). Shorter steps have too few choices per expert for that way of MLX and run as before, so the speed after the prompt does not change. Since [F013](/features/f013-drafting), steps of up to 8 tokens share the reading with a function of ours.
 
 | Prompt | Step 6 | Step 7 | Tokens per second in the prompt |
 | --- | --- | --- | --- |

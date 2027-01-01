@@ -2,7 +2,7 @@
 title: "Drafting"
 uid: 01a2cd6a-b059-7509-8ed2-4d1b2681260a
 alias: "f013"
-state: "in_progress"
+state: "done"
 priority: "high"
 complexity: "high"
 epic: "e001"
@@ -68,7 +68,7 @@ This is an estimate, because the text was not in the exact format of the model.
 1. **Same results.** Done, see below. Find why a token gets other logits in a longer step, and make them equal for up to 8 tokens.
 2. **Rounds with copied text.** Done, see below. Guess, check, keep what is right, and take back the rest from all caches. This needs no new model and tests everything that a drafter needs too.
 3. **The drafter**, also for temperatures above 0. Done, see below.
-4. **Cheaper steps**, if the times then show that it matters: read an expert once when several tokens of a step choose it.
+4. **Cheaper steps**, if the times then show that it matters: read an expert once when several tokens of a step choose it. Done, see below.
 
 Each step is measured before the next one begins.
 
@@ -181,6 +181,45 @@ The two ways ran one after the other, while builds used the Mac now and then.
 
 **Open:** packed weights for the drafter, which could save 1 to 2 ms per round.
 
+## Step 4: cheaper steps
+
+A step of up to 8 tokens now reads the matrices of an expert once, for all of its tokens that chose it.
+
+**Is it worth it?** Measured before anything was built, on 2027-01-01 with an idle Ollama:
+
+| Tokens in the step | Reads that repeat another one | Time | If further tokens cost no work of experts |
+| --- | --- | --- | --- |
+| 1 | 0% | 22.0 ms | 21.9 ms |
+| 2 | 21 to 24% | 25.3 ms | 22.5 ms |
+| 4 | 38 to 43% | 31.6 ms | 23.2 ms |
+| 8 | 52 to 55% | 45.1 ms | 25.6 ms |
+
+The repeats are from three answers with the drafter: code, a story, and an explanation. So the experts are about 85% of the cost of a further token, and up to half of their reads are not needed.
+
+**The function.** MLX shares a read only from 64 tokens on, so `Expert.few` is a Metal function of ours. Each of the 8 choices of each token gets its SIMD groups. A group looks for all choices of the same expert, and only the first of them works, for all of these tokens at once. Nothing has to be sorted. A token gets the same bytes in steps of 1 to 8 tokens.
+
+| Tokens in the step | Before | After |
+| --- | --- | --- |
+| 1 | 22.1 ms | 22.2 ms |
+| 2 | 25.5 ms | 25.3 ms |
+| 4 | 31.8 ms | 29.9 ms |
+| 8 | 45.2 ms | 40.3 ms |
+
+These are the fastest of 8 rounds, in turns. **The gain is smaller than the repeats allow**, because the multiplications remain: only the reading and decoding is shared. 8 rows of a matrix per group are best for one token, and 4 for several. 2 rows were slower.
+
+**More guesses.** A further token takes 0.12 of the time of a single one now, and `worth` counted 0.2. With the measured times it checks more guesses: 3.79 tokens per step instead of 3.66 for the agent, and 2.15 instead of 2.02 for prose.
+
+**Whole answers**, the 15 requests of step 3 with the drafter, in the order before, after, after, before:
+
+| Answers | Before | After |
+| --- | --- | --- |
+| 13 of the agent | 50.9 and 53.0 per second | 53.5 and 55.4 |
+| 2 for prose | 37.5 and 37.0 | 33.2 and 38.7 |
+
+Ollama used the same GPU the whole time, so these speeds are far too low, and for prose the noise is larger than the gain. The agent was about 5% faster. **This has to be measured again on a quiet Mac.** All 15 answers were the same with and without the drafter. 10 of the 15 were the same as before step 4: the function adds up in another order than MLX, so the last bits changed, and with them some answers.
+
+**Checks:** a unit test compares the function with `gather_qmm` of MLX in both formats, for 1 to 8 tokens, and wants the same bytes for any number of tokens. The model check passes with the same limits as before.
+
 ## What we learn from blood-mlx
 
 [blood-mlx](https://github.com/franalgaba/blood-mlx) runs another model, Qwen4-35B-A3B, in Blood with MLX. It has a DFlash2 drafter of the same form as ours: 5 layers, blocks of 8, and 16 candidates. Its licence is MIT, so code can be used with its notice. We read the code at b1bb034 and did not run it. The times are its own, on an M3 Ultra.
@@ -192,7 +231,7 @@ The two ways ran one after the other, while builds used the Mac now and then.
 - **The context of all 5 layers in one product**, because their keys and values come from the same input.
 - **Copying first, and the drafter only if there is nothing to copy.** There, copying needs 3 equal tokens and 2 to guess, and pauses for 2 rounds after a round without a right guess. The best rule for us has to be measured with the drafter.
 
-**For step 4:** with several tokens in a step, it sorts the pairs of token and expert by the expert, so that rows with the same expert are computed next to each other. A round of 8 tokens takes 19.4 ms without the drafter there, 2.1 times a single token. Ours takes 2.4 times.
+**For step 4:** with several tokens in a step, it sorts the pairs of token and expert by the expert, so that rows with the same expert are computed next to each other. A round of 8 tokens takes 19.4 ms without the drafter there, 2.1 times a single token. Ours took 2.4 times, and takes 1.8 times since step 4.
 
 **A limit of MLX, which does not matter for us:** it hands work to the GPU early when the arrays of a batch pass a limit of megabytes, and blood-mlx avoids that. In F004 a higher limit made our program slower. Now the best of 3 runs was 43.7 tokens per second with `MLX_MAX_MB_PER_BUFFER=1000`, 43.7 with 100000, and 41.7 without. The load of the Mac was at 46. For the drafter, measured with less noise, a higher limit changed nothing.
 
