@@ -213,6 +213,10 @@ priv fn check_saved(m: Model, ids: [u32]) needs { Mlx, std.sys.Fs, std.sys.Env, 
         let known = read_on(m, mut c, ids, sizes)?
         // The conversation is ahead of its point now.
         let size = c.store(path, mark, false)?
+        // First from the end, and then from the point.
+        let ends: Vec<Vec<u32>> = []
+        if m.draft is .Some(_) { ends = guess_on(m, mut c, ids[0])? }
+        let after = read_on(m, mut c, ids, [1, 300])?
         let guessed: Vec<Vec<u32>> = []
         if m.draft is .Some(_) {
             if c.start(ask)? != n { fail MlxError { message: "the point that was saved is not there" } }
@@ -226,12 +230,15 @@ priv fn check_saved(m: Model, ids: [u32]) needs { Mlx, std.sys.Fs, std.sys.Env, 
         let loaded = ms(begun, std.perf.now_ns())
         let real = mlx_active() - std.num.min(before, mlx_active())
         if real > d.bytes() + 30_000_000 || d.bytes() > real + 30_000_000 { fail MlxError { message: "a loaded conversation counts ${d.bytes() / 1_000_000} MB, and MLX has ${real / 1_000_000}" } }
+        if m.draft is .Some(_) { if guess_on(m, mut d, ids[0])? != ends { fail MlxError { message: "at the end of a file, the drafter guesses something else" } } }
+        if read_on(m, mut d, ids, [1, 300])? != after { fail MlxError { message: "going on from the end of a file gives other numbers" } }
         for way in ["from a file", "back at the place of the file"] {
             if d.start(ask)? != n { fail MlxError { message: "the tokens of the file were not found" } }
             if read_on(m, mut d, ids, sizes)? != known { fail MlxError { message: "going on $way after $n tokens gives other numbers" } }
         }
         if m.draft is .Some(_) {
             d.load(Saved.open(path, mark)?, true)?
+            if d.start(ask)? != n { fail MlxError { message: "the tokens of the file were not found" } }
             if guess_on(m, mut d, ids[0])? != guessed { fail MlxError { message: "after loading, the drafter guesses something else" } }
             let some: u64 = 0
             for x in guessed { some += x.len() - 1 }

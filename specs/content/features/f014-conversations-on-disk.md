@@ -2,7 +2,7 @@
 title: "Conversations on disk"
 uid: 01a2d21a-da4c-75b8-aaa3-a1879eb97eac
 alias: "f014"
-state: "in_progress"
+state: "done"
 priority: "medium"
 complexity: "medium"
 epic: "e001"
@@ -13,7 +13,7 @@ acceptance:
   - text: "After a restart, a conversation of 40,000 tokens goes on, and the first token of the next answer comes in under 2 s."
     done: true
   - text: "The answer has the same bytes as without the restart, with and without the drafter. The check compares this."
-    done: false
+    done: true
   - text: "After a restart, the first step of OpenCode in a known project begins its answer in under 1 s."
     done: true
   - text: "A file that is cut off, damaged, or from another model or version is not used. The server reads the prompt instead."
@@ -60,7 +60,7 @@ The last point of a conversation, which is the place before its last answer. The
 | The context of the drafter, if there is one | At most 84 MB |
 | The logits and the tokens | About 1 MB |
 
-The kept beginnings are saved in the same way. Older points are not.
+The kept beginnings are saved in the same way. Older points are not. Step 5 added the end of the conversation.
 
 ## Options for when to save
 
@@ -119,7 +119,7 @@ The model check takes 132 s with the drafter, and 14 s of that are new.
 Each is one run. 0.46 s of it is loading the file of 1.5 GB. It had just been written, so macOS may have had it in memory. The server takes about 5 s to start, and saved this conversation in 0.5 s when it stopped.
 
 - **The same answer, if the thinking is left out.** Then the server goes back to the last question with and without a restart, and the answers had the same bytes, with the drafter and with copying, at 4,300 and at 40,600 tokens.
-- **Maybe another answer, if everything is sent back,** the thinking too. The server that runs on has the last answer in memory, token by token. The file ends at the question, so the answer is read again, in one step. That changes the last bits of the numbers, and in the check the next answer was another one. The same happens today when a conversation is freed from memory. So the second acceptance item stays open. To save the end of the conversation too would solve it, for about 170 MB more in each file.
+- **Maybe another answer, if everything is sent back,** the thinking too. The server that runs on has the last answer in memory, token by token. The file ends at the question, so the answer is read again, in one step. That changes the last bits of the numbers, and in the check the next answer was another one. The same happens today when a conversation is freed from memory. Step 5 changed that.
 - **What is saved:** conversations and kept beginnings of at least 1,024 tokens, each in a file of its own. A file replaces those from earlier in the same conversation. If not all fit under the limit, those that were used last are saved.
 - **What is deleted:** only files with names as ours, 16 digits and `.talk`. Those of another model or version are not used, and go first.
 - **A damaged file** shows only when all of it is read. Then the server reads the prompt, and the other conversations stay.
@@ -168,7 +168,20 @@ The time is from the request to the first text, thinking, or call that OpenCode 
 - **A new session needs to read only 13 tokens.** Most of its time is the title, which OpenCode asks for at once.
 - **The sessions are short,** 4,600 to 12,800 tokens, so without files most restarts cost only 5 to 7 s. The large gain is at 40,000 tokens, see step 2. No such session was tried with OpenCode.
 - **Only stopping with Ctrl-C was tried here.** These agents never rest for 30 s, so a crash in the middle of a task would lose more. See step 3.
-- **OpenCode sends everything back,** so the second acceptance item matters for it: after a restart the next answer can be another one than without. The tasks were solved all the same.
+- **OpenCode sends everything back,** so after a restart the next answer could be another one than without. Step 5 changed that.
+
+## Results of step 5
+
+A file now has the conversation up to its end, and what is needed to go back to the last question. After loading, both places are there, as in memory. Measured on 2027-01-02:
+
+- **The same answer in both cases:** if a program leaves out the thinking, and if it sends everything back. The server check compares the answers with those of a server that runs on, with the drafter and with copying, at 4,300 and 4,450 tokens. `check` compares the bytes of the logits and the guesses of the drafter, from the end and from the point.
+- **Less to read.** One more question in a session of OpenCode read 19 tokens after a restart, and not 131 to 374 as in step 4. The first token came after 0.28 to 0.29 s in 3 tasks, and not after 0.38 to 0.67 s. In the middle of a task it took 0.41 to 0.47 s, and in a new session 0.84 to 0.87 s. The 3 tasks were solved.
+- **The files grow little.** The plan said 170 MB more. But most rows of a window are there already for the point, so only those after it are added: about 4 MB, and 0.2 MB for each token after the question. From 1,023 tokens on, it is only 32 KB for each.
+- **As fast as before** at 40,592 tokens: 0.73 s to the first token after a restart with the drafter, and 0.75 s with copying.
+- **Files from before are not used.** The format has another number. They are the first to be deleted.
+- **Do the tests find mistakes?** 6 wrong versions were made on purpose: a window that is a row off, an input of a convolution from the wrong place, context of the drafter only for the end, a point that is not found, a request that starts at the end and not at its point, and the logits of the wrong place. The unit tests find all 6, one only after they were improved.
+
+Points before the last one are still not saved. A request that goes back further than the last question, as after an edit, reads from the kept beginning after a restart. Without the restart it could go on from one of up to 3 older points.
 
 ## Steps
 
@@ -176,8 +189,7 @@ The time is from the request to the first text, thinking, or call that OpenCode 
 2. **Done.** The files of the server, with the limit, and saving when it stops.
 3. **Done.** Saving when a conversation is freed or not used, in pieces.
 4. **Done.** OpenCode with a restart in the middle of a session, in the sandbox of F010.
-
-All steps are done. The feature stays open because of the second acceptance item.
+5. **Done.** The end of a conversation too, so that the answers stay the same when a program sends everything back.
 
 ## Not part of this
 

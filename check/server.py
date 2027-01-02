@@ -376,8 +376,7 @@ def restart():
     rules = "You are a careful helper. " + " ".join(f"Rule {i}: keep item {i} of the list in mind." for i in range(300))
     first = {"role": "user", "content": "Name ten rivers in Europe, one per line, without anything else."}
     then = {"role": "user", "content": "Write two sentences about the first one."}
-    # Most programs leave out the thinking. If all is sent back, the server that runs on has read the answer already, and a file has only the
-    # question. Then the answer is read in other steps, which changes the last bits of the numbers, so the next answer can differ.
+    # Most programs leave out the thinking, and go on from the last question. Those that send all back go on from the end of the answer.
     ways = ("without the thinking", "with everything")
     talks = {k: [{"role": "system", "content": f"{rules} This is the one {k}."}, first] for k in ways}
 
@@ -415,9 +414,9 @@ def restart():
         start("--keep", keep)
         got = {k: turn(after(one)[k]) for k in ways}
         for k in ways:
-            check(f"{k}, the conversation goes on after a restart", got[k][1] >= one[k][2] and got[k][3] < 2, f"{got[k][1]} of {got[k][2]} tokens, first piece after {got[k][3]} s, without a restart {two[k][1]} tokens and {two[k][3]} s")
+            check(f"{k}, the conversation goes on after a restart", got[k][1] == two[k][1] >= one[k][2] and got[k][3] < 2, f"{got[k][1]} of {got[k][2]} tokens, first piece after {got[k][3]} s, without a restart {two[k][1]} tokens and {two[k][3]} s")
             same = got[k][0] == two[k][0]
-            check(f"{k}, the answer is {'the same' if same else 'another one'}", (same or k == ways[1]) and len(got[k][0][0]) > 100, f"{len(got[k][0][0])} characters and {len(got[k][0][1])} of thinking, {got[k][0][0][:50]!r}")
+            check(f"{k}, the answer is {'the same' if same else 'another one'}", same and len(got[k][0][0]) > 100, f"{len(got[k][0][0])} characters and {len(got[k][0][1])} of thinking, {got[k][0][0][:50]!r}")
         k = ways[0]
         new = turn([talks[k][0], {"role": "user", "content": "What is 2 plus 3? Reply with only the number."}])
         check("a new conversation goes on after the saved instructions", new[1] > 3000 and new[3] < 1 and "5" in new[0][0], str(new[1:]))

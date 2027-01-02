@@ -6,12 +6,16 @@ priv fn made(shape: [i32], dtype: u32, mut seed: u64) -> Arr needs { Mlx } {
     let n: u64 = if dtype == F32 { 4 } else { 2 }
     let width = n
     for d in shape { n *= d.to_u64() }
-    let b: Vec<u8> = Vec.filled(n, 0u8)
-    for i in 0u64..n {
+    // The same block again and again, which is much faster. No two rows are equal, because its length is not a multiple of theirs.
+    let block: Vec<u8> = Vec.filled(std.num.min(n, 65_524), 0u8)
+    for i in 0u64..block.len() {
         seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648
         let x = (seed >> 16) % 256
-        b[i] = (if i % width == width - 1 { x % 127 } else { x }).to_u8()
+        block[i] = (if i % width == width - 1 { x % 127 } else { x }).to_u8()
     }
+    let b = std.bytes.Bytes.new()
+    while b.len() + block.len() <= n { b.push_bytes(block) }
+    b.push_bytes(block[0..n - b.len()])
     Arr.of_bytes(b, shape, dtype)
 }
 /// A conversation of `n` tokens with a point there, and then `more` tokens.
@@ -49,46 +53,69 @@ priv fn gone(mut c: Session) needs { Mlx } {
     c.clear()
     for a in c.s.held() { a.free() }
 }
-/// All bytes of a conversation that stands at a point.
+/// All bytes of a conversation that the next step can need. Of a window, those are the last 1,023 rows, and
+/// of the context of the drafter the last 2,048.
 priv fn all_bytes(c: Session) -> Vec<Vec<u8>> needs { Mlx } fails { MlxError } {
     let out: Vec<Vec<u8>> = []
-    for m in c.s.mem {
-        let n = m.used.to_u64() * 1024
-        out.push(m.k.slice([0, 0, 0, m.used, 8, 128]).bytes(n, 2)?)
-        out.push(m.v.slice([0, 0, 0, m.used, 8, 128]).bytes(n, 2)?)
+    for v in 0u64..VISITS {
+        let m = c.s.mem[v]
+        let rows = if visit_layer(v) % 6 == 5 { m.used } else { std.num.min(m.used, 1023i32) }
+        let n = rows.to_u64() * 1024
+        out.push(m.k.slice([m.used - rows, 0, 0, m.used, 8, 128]).bytes(n, 2)?)
+        out.push(m.v.slice([m.used - rows, 0, 0, m.used, 8, 128]).bytes(n, 2)?)
         out.push(m.hk.bytes(3 * 1024, 2)?)
         out.push(m.hv.bytes(3 * 1024, 2)?)
         out.push(m.ha.bytes(3 * 2304, 2)?)
         out.push(m.hm.bytes(3 * 2304, 4)?)
     }
-    if c.s.context is .Some(x) { out.push(x.rows.slice([0, 0, x.used, KV]).bytes(x.used.to_u64() * KV.to_u64(), 2)?) }
+    if c.s.context is .Some(x) {
+        let n = std.num.min(x.used, STAY)
+        out.push(x.rows.slice([x.used - n, 0, x.used, KV]).bytes(n.to_u64() * KV.to_u64(), 2)?)
+    }
     out.push((c.logits ?? fail bad("no logits")).bytes(VOCAB.to_u64(), 4)?)
     out
 }
 
-test "a file has the last point of a conversation, also when that has gone on" (seed: u64) {
+/// The position after the context of the drafter.
+priv fn next_of(c: Session) -> u64 { if c.s.context is .Some(x) { x.first + x.used.to_u64() } else { 0 } }
+
+test "a file has a conversation at its end and at its last point" {
     provide { Mlx, std.sys.SystemFs, std.sys.SystemEnv } {
         mlx_open()?
         let dir = std.r#test.TempDir.with_prefix("talk")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = dir.join("a.talk")?
-        for more in [0i32, 5] {
-            let c = made_talk(20, more, seed % 1_000_000)?
-            let n = c.store(path, 77, false)?
-            assert std.sys.Fs.stat(path)?.len == n
+        // Also on both sides of the window, with an answer that is longer than it, and with one after which the drafter's context has
+        // no rows from before the point.
+        for (n, more, late) in [(20i32, 0i32, false), (20, 5, false), (20, 5, true), (1000, 60, false), (1100, 3, false), (30, 1100, false), (2100, 9, false)] {
+            let c = made_talk(n, more, 7)?
+            if late { if c.s.context is .Some(x) {
+                let y = Context.new(22)
+                let pool = mlx_mark()
+                y.rows = y.rows.put(x.rows.slice([22, 0, 25, KV]), 0)
+                y.used = 3
+                c.s.context = .Some(y)
+                c.s.settle([])?
+                mlx_release(pool)
+            } }
+            let size = c.store(path, 77, false)?
+            assert std.sys.Fs.stat(path)?.len == size
             assert !std.sys.Fs.exists("$path.part")?
             let f = Saved.open(path, 77)?
-            assert f.ids == c.ids[0..20].to_vec()
+            assert f.ids == c.ids && f.pos == n.to_u64()
             let d = Session.new(1)
             d.load(f, true)?
-            // Back to the point in memory, which must be the same.
-            let ask = c.ids[0..20].to_vec()
-            ask.push(9_999)
-            assert c.start(ask)? == 20
             assert d.ids == c.ids && d.s.pos == c.s.pos
             assert all_bytes(d)? == all_bytes(c)?
-            assert (d.s.context ?? Context.new(7)).first == (c.s.context ?? Context.new(8)).first
-            assert d.reach(ask) == 20
+            assert next_of(d) == next_of(c)
+            // Back to the point, in both.
+            let ask = c.ids[0..n.to_u64()].to_vec()
+            ask.push(9_999)
+            assert f.reach(ask) == n.to_u64() && d.reach(ask) == n.to_u64()
+            assert c.start(ask)? == n.to_u64() && d.start(ask)? == n.to_u64()
+            assert d.ids == c.ids && d.s.pos == c.s.pos
+            assert all_bytes(d)? == all_bytes(c)?
+            assert next_of(d) == next_of(c)
             d.load(f, false)?
             assert d.s.context is .None
             gone(mut c)
@@ -101,13 +128,20 @@ test "a file has the last point of a conversation, also when that has gone on" (
     }
 }
 
+test "how much of a request a file spares" {
+    let have = [1u32, 2, 3, 4, 5]
+    for (ids, want) in [([1u32, 2, 3, 4, 5, 6].to_vec(), 5u64), ([1u32, 2, 3, 4, 5].to_vec(), 5), ([1u32, 2, 3, 4, 9].to_vec(), 3), ([1u32, 2, 3].to_vec(), 3), ([1u32, 2, 9].to_vec(), 0), ([9u32].to_vec(), 0)] {
+        assert reach_of(have, 3, ids) == want
+    }
+}
+
 test "a file that is damaged, cut off, or from another model is not used" {
     provide { Mlx, std.sys.SystemFs, std.sys.SystemEnv } {
         mlx_open()?
         let dir = std.r#test.TempDir.with_prefix("talk")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = dir.join("a.talk")?
-        let c = made_talk(20, 0, 3)?
+        let c = made_talk(20, 5, 3)?
         let n = c.store(path, 77, false)?
         let want = all_bytes(c)?
         let good = std.sys.Fs.read(path)?
@@ -122,16 +156,16 @@ test "a file that is damaged, cut off, or from another model is not used" {
             assert (try Saved.open(wrong, 77)).is_err()
         }
         // One bit in each word of the head, in the tokens, and in the arrays and their checksum. The last ones show only when all is read.
-        for at in [0u64, 8, 16, 24, 30, 32, 40, 48, 56, 64, 143, 144, 200_000, n / 2, n - 9, n - 1] {
+        for at in [0u64, 8, 16, 24, 30, 32, 40, 48, 56, 64, 171, 172, 200_000, n / 2, n - 9, n - 1] {
             let b = good.clone()
             b[at] = b[at] ^ 4
             std.sys.Fs.write(wrong, b)?
             let r = try Saved.open(wrong, 77)
-            if at < 144 { assert r.is_err() } else {
+            if at < 172 { assert r.is_err() } else {
                 let .Ok(f) = r else { fail bad("the head is good") }
                 assert (try c.load(f, true)).is_err()
                 // The conversation is still there, and nothing was left behind.
-                assert c.ids.len() == 20 && all_bytes(c)? == want
+                assert c.ids.len() == 25 && all_bytes(c)? == want
                 assert mlx_active() <= before + 1_000_000
             }
         }

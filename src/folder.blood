@@ -73,14 +73,14 @@ priv fn Folder.shrink(mut f: Folder, more: u64) needs { std.sys.Fs } fails { Mlx
     while f.files.len() > 0 && f.bytes() + more > f.limit { f.remove(0)? }
 }
 
-/// The number of the longest file that a request has all tokens of, and that is longer than `least`.
+/// The number of the file that spares a request the most tokens, if those are more than `least`.
 pub fn Folder.find(f: Folder, ids: [u32], least: u64) -> Option<u64> {
     let best: Option<u64> = .None
     let long = least
     for i in 0u64..f.files.len() {
-        if f.files[i].saved is .Some(x) { if x.ids.len() > long && agreeing(x.ids, ids) == x.ids.len() {
+        if f.files[i].saved is .Some(x) { if x.reach(ids) > long {
             best = .Some(i)
-            long = x.ids.len()
+            long = x.reach(ids)
         } }
     }
     best
@@ -116,9 +116,9 @@ pub fn Folder.room(mut f: Folder, ids: [u32], rows: u64, bytes: u64, begin: bool
         f.touch(i)
         return .None
     }
-    // It replaces the files from earlier in the same conversation.
+    // It replaces the files from earlier in the same conversation. Those agree with it up to their point, and not always with the answer after it.
     for i in 0u64..f.files.len() {
-        f.files[i].old = if f.files[i].saved is .Some(x) { x.begin == begin && (if begin { x.ids == ids } else { agreeing(x.ids, ids) == x.ids.len() }) } else { false }
+        f.files[i].old = if f.files[i].saved is .Some(x) { x.begin == begin && (if begin { x.ids == ids } else { x.reach(ids) > 0 }) } else { false }
     }
     // Room comes first, so that the files are never above the limit.
     let i: u64 = 0
@@ -136,7 +136,7 @@ pub fn Folder.added(mut f: Folder, path: str) needs { std.sys.Fs } fails { MlxEr
     }
     f.files.push(Entry { path: path.clone(), bytes: file_size(path)?, saved: .Some(Saved.open(path, f.mark)?), old: false })
 }
-/// Writes the last point of a conversation at once.
+/// Writes a conversation at once.
 pub fn Folder.put(mut f: Folder, c: Session, begin: bool) needs { Mlx, std.sys.Fs } fails { MlxError } {
     let (ids, rows, n) = c.outline()
     let path = f.room(ids, rows, n, begin)? ?? return

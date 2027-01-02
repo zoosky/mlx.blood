@@ -41,23 +41,28 @@ test "the files of a folder: found again, replaced, and under the limit" {
         let b = made_talk(30, 0, 2)?
         f.put(a, false)?
         f.put(b, false)?
-        assert lengths(f) == [20, 30]
+        assert lengths(f) == [25, 30]
         for x in f.files { assert std.sys.Fs.stat(x.path)?.mode & 0o777 == 0o600 }
         // The same again is not written, and counts as used.
         f.put(a, false)?
-        assert lengths(f) == [30, 20]
+        assert lengths(f) == [30, 25]
         let ask = a.ids.clone()
         assert f.find(ask, 0) == .Some(1)
-        assert f.find(ask, 19) == .Some(1)
-        assert f.find(ask, 20) is .None
+        assert f.find(ask, 24) == .Some(1)
+        assert f.find(ask, 25) is .None
+        // Without the whole answer, it goes back to the point.
+        assert f.find(ask[0..22], 19) == .Some(1)
+        assert f.find(ask[0..22], 20) is .None
         assert f.find(ask[0..19], 0) is .None
         // A beginning with the same tokens has a file of its own, and the conversation that goes on replaces only the conversation.
-        f.put(a, true)?
-        a.save()?
-        f.put(a, false)?
-        assert lengths(f) == [30, 20, 25]
+        let begun = made_talk(20, 0, 1)?
+        f.put(begun, true)?
+        // It went back to its point, and has another answer now.
+        let on = made_talk(20, 9, 1)?
+        f.put(on, false)?
+        assert lengths(f) == [30, 20, 29]
         assert [if x.saved is .Some(s) { s.begin } else { false } for x in f.files] == [false, true, false]
-        assert f.find(ask, 0) == .Some(2)
+        assert f.find(on.ids, 20) == .Some(2)
         // What is not ours stays, also what a program left that was stopped while it was writing under another name.
         let other = std.path.join(dir, "letter.talk")
         std.sys.Fs.write(other, [1, 2, 3])?
@@ -67,18 +72,18 @@ test "the files of a folder: found again, replaced, and under the limit" {
         assert std.sys.Fs.exists(other)? && names_in(dir)?.len() == 5
         // Used is used, also for the next start.
         g.touch(0)
-        assert lengths(opened(dir, 1_000_000_000)?) == [20, 25, 30]
+        assert lengths(opened(dir, 1_000_000_000)?) == [20, 29, 30]
         // Files of another model are not used, and go first.
         assert Folder.open(dir, 1_000_000_000, 78, true)?.count() == 0
         let size = g.files[2].bytes
         let c = made_talk(28, 0, 3)?
         c.store(std.path.join(dir, "ffffffffffffffff.talk"), 78, false)?
         let h = opened(dir, 1_000_000_000)?
-        assert lengths(h) == [0, 20, 25, 30]
+        assert lengths(h) == [0, 20, 29, 30]
         h.limit = h.bytes()
         let d = made_talk(27, 0, 4)?
         h.put(d, false)?
-        assert lengths(h) == [20, 25, 30, 27] && h.bytes() <= h.limit
+        assert lengths(h) == [20, 29, 30, 27] && h.bytes() <= h.limit
         h.limit = 2 * size
         h.put(c, false)?
         assert lengths(h) == [27, 28] && h.bytes() <= h.limit
@@ -91,7 +96,7 @@ test "the files of a folder: found again, replaced, and under the limit" {
         // A lower limit counts from the start.
         assert lengths(opened(dir, size)?) == [28]
         assert names_in(dir)?.len() == 3 && std.sys.Fs.exists(other)?
-        let all = [a, b, c, d, long]
+        let all = [a, b, c, d, long, begun, on]
         for x in mut all { gone(mut x) }
     }
 }
@@ -180,6 +185,7 @@ test "a conversation is saved in pieces while it goes on, when it rests, and whe
         // It goes back and on while the file is written. The next step writes over the rows after the point, and then past the free room.
         let c = Session.new(2)
         std.mem.swap(mut c, mut h.seats[0].session)
+        let end = all_bytes(c)?
         assert c.start(ask)? == n
         let want = all_bytes(c)?
         let seed: u64 = 9
@@ -206,7 +212,8 @@ test "a conversation is saved in pieces while it goes on, when it rests, and whe
         assert !h.tend([], 0) && h.queue.is_empty()
         let d = Session.new(1)
         d.load(Saved.open(h.folder.files[0].path, 77)?, true)?
-        assert all_bytes(d)? == want
+        assert all_bytes(d)? == end
+        assert d.start(ask)? == n && all_bytes(d)? == want
         gone(mut d)
         h.clear()
 
@@ -237,6 +244,7 @@ test "a conversation is saved in pieces while it goes on, when it rests, and whe
 
         // Without a folder that can be written, the server goes on.
         h.folder = Folder.open(dir, 4_000_000_000, 77, true)?
+        let had = h.folder.count()
         h.folder.dir = "$dir/none"
         h.rest = 0
         h.seats[0].session = made_talk(1040, 0, 7)?
@@ -244,10 +252,10 @@ test "a conversation is saved in pieces while it goes on, when it rests, and whe
         assert h.queue.is_empty() && h.seats[0].session.ids.len() == 1040
         // It is not tried again and again, but only after the next use.
         h.folder.dir = dir.clone()
-        assert !h.tend([], 0) && h.queue.is_empty() && h.folder.count() == 0
+        assert !h.tend([], 0) && h.queue.is_empty() && h.folder.count() == had
         h.seats[0].tried = 0
         while h.tend([], 0) {}
-        assert h.folder.count() == 1
+        assert h.folder.count() == had + 1
         h.clear()
     }
 }

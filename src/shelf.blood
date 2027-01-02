@@ -143,13 +143,15 @@ pub fn Shelf.start(mut h: Shelf, ids: [u32], busy: [u64]) -> Option<(u64, u64)> 
     // To read a few tokens is faster than to load a file.
     let file = h.folder.find(ids, known + START - 1)
     // One that was just freed is soon in a file.
-    let soon = std.num.max(known, if file is .Some(f) { if h.folder.files[f].saved is .Some(x) { x.ids.len() } else { 0 } } else { 0 }) + START
-    for w in h.queue { if w.gone && w.ids.len() >= soon && agreeing(w.ids, ids) == w.ids.len() { return .None } }
+    let soon = std.num.max(known, if file is .Some(f) { if h.folder.files[f].saved is .Some(x) { x.reach(ids) } else { 0 } } else { 0 }) + START
+    for w in h.queue { if w.gone && w.reach(ids) >= soon { return .None } }
     let fresh = start is .Some(_) || file is .Some(_)
     if fresh { for k in 0u64..offers.len() { offers[k].reach = 0 } }
     let i = choose(offers, h.most) ?? return .None
     let had = if fresh { 0 } else if i < h.seats.len() { h.seats[i].session.reach(ids) } else { 0 }
-    let more = (ids.len() - had) * TOKEN + POINT + (if had == 0 { EMPTY + h.extra } else { 0 })
+    // A file can have more tokens than the request, if that goes back to its point.
+    let all = if file is .Some(f) { if h.folder.files[f].saved is .Some(x) { std.num.max(x.ids.len(), ids.len()) } else { ids.len() } } else { ids.len() }
+    let more = (all - had) * TOKEN + POINT + (if had == 0 { EMPTY + h.extra } else { 0 })
     let held = if had == 0 { 0 } else { h.seats[i].session.bytes() }
     for b in busy { held += h.seats[b].session.bytes() }
     if busy.len() > 0 && held + more > h.limit { return .None }
@@ -172,7 +174,10 @@ pub fn Shelf.start(mut h: Shelf, ids: [u32], busy: [u64]) -> Option<(u64, u64)> 
             h.folder.refuse(f)
             return h.start(ids, busy)?
         } }
-        if start is .None { return .Some((i, h.seats[i].session.ids.len())) }
+        if start is .None {
+            let n = h.seats[i].session.start(ids)?
+            return .Some((i, n))
+        }
     }
     if start is .Some(j) {
         // Before anything is freed, because that could be this beginning.
@@ -227,7 +232,7 @@ priv fn Shelf.wanted(mut h: Shelf, ids: [u32], rows: u64, bytes: u64, begin: boo
     }
     true
 }
-/// Puts the last point of conversation `i` in the queue, before it is freed.
+/// Puts conversation `i` in the queue, before it is freed.
 priv fn Shelf.leave(mut h: Shelf, i: u64) needs { Mlx, std.sys.Stdio } {
     let (ids, rows, bytes) = h.seats[i].session.outline()
     if h.wanted(ids, rows, bytes, false, true) {
