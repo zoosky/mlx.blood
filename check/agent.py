@@ -1,12 +1,15 @@
 """Lets OpenCode do 10 small tasks with mlx-blood-server, and judges the results with checks that it does not see.
 
     python3 check/agent.py WORK_DIR selftest             # the checks and the sandbox, without a model
-    python3 check/agent.py WORK_DIR MODEL_DIR [--draft WAY] [TASK...]
+    python3 check/agent.py WORK_DIR MODEL_DIR [--draft WAY] [--restart keep|forget] [TASK...]
+
+With --restart, the server stops and starts again in the middle of each task, before one more question in the same session, and before a new session
+in the same project. With `keep` it saves the conversations, with `forget` it does not, to compare.
 
 OpenCode runs commands without asking. So it runs in a sandbox of macOS that writes only below WORK_DIR/box, reads no other files of the user,
 and connects only to the server and to itself. The script stops if the sandbox does not hold.
 """
-import http.client, json, os, pathlib, re, secrets, shutil, signal, subprocess, sys, threading, time
+import http.client, json, os, pathlib, re, secrets, shutil, signal, subprocess, sys, tempfile, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = pathlib.Path(__file__).resolve().parent.parent
@@ -14,6 +17,9 @@ WORK = pathlib.Path(sys.argv[1]).resolve()
 BOX = WORK / "box"
 NAMES = sys.argv[3:]
 DRAFT = [NAMES.pop(0), NAMES.pop(0)] if NAMES[:1] == ["--draft"] else []
+RESTART = (NAMES.pop(0), NAMES.pop(0))[1] if NAMES[:1] == ["--restart"] else ""
+if RESTART not in ("", "keep", "forget"):
+    sys.exit("--restart needs keep or forget")
 SERVER, RECORDER, OPENCODE, SECONDS = 8090, 8091, 8092, 180
 
 SANDBOX = """(version 1)
@@ -135,7 +141,45 @@ def sandbox_holds():
     return good and not (out / "new.txt").exists()
 
 
+server, KEEP = None, []
+
+
+def start_server():
+    global server
+    with open(WORK / "server.log", "a") as log:
+        at = log.tell()
+        server = subprocess.Popen([str(HERE / "mlx-blood-server"), sys.argv[2], "--port", str(SERVER), *DRAFT, *KEEP], stderr=log)
+    while b"http://" not in (WORK / "server.log").read_bytes()[at:]:
+        if server.poll() is not None:
+            sys.exit("the server did not start")
+        time.sleep(0.05)
+
+
+def stop_server():
+    """As Ctrl-C does. It waits for the end, because two servers would have the model in memory twice."""
+    server.send_signal(signal.SIGINT)
+    if code := server.wait(60):
+        print("the server ended with status", code)
+
+
 record = []
+# The steps before which the server restarts, the requests that are with the server, and what was measured after each restart.
+restarts, open_now, turn, after = set(), 0, threading.Condition(), []
+
+
+def restart(what):
+    """Only when no request is with the server. The caller holds `turn`."""
+    turn.wait_for(lambda: open_now == 0)
+    t = time.time()
+    stop_server()
+    t2 = time.time()
+    start_server()
+    after.append({"what": what, "stop": t2 - t, "start": time.time() - t2})
+
+
+def has_answer(event):
+    """Whether an event of a stream has text, thinking, or a part of a call. The first event has only the role."""
+    return any(c["delta"].get(k) for c in event.get("choices", []) for k in ("content", "reasoning_content", "tool_calls"))
 
 
 class Recorder(BaseHTTPRequestHandler):
@@ -146,8 +190,28 @@ class Recorder(BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
-        if b'"tools"' in body:
-            record.append(json.loads(body))
+        global open_now
+        step = b'"tools"' in body
+        with turn:
+            if step:
+                record.append(json.loads(body))
+                if len(record) in restarts:
+                    restarts.discard(len(record))
+                    restart(f"step {len(record)}")
+            open_now += 1
+            # The first step after a restart.
+            mine = after[-1] if step and after and "first" not in after[-1] else None
+            if mine is not None:
+                mine["first"] = None
+        try:
+            self.forward(body, mine)
+        finally:
+            with turn:
+                open_now -= 1
+                turn.notify_all()
+
+    def forward(self, body, mine):
+        t, rest = time.time(), b""
         c = http.client.HTTPConnection("127.0.0.1", SERVER, timeout=300)
         try:
             c.request("POST", self.path, body, {"Host": f"127.0.0.1:{SERVER}", "Content-Type": "application/json"})
@@ -159,6 +223,16 @@ class Recorder(BaseHTTPRequestHandler):
             while x := r.read1(65536):
                 self.wfile.write(x)
                 self.wfile.flush()
+                if mine is None:
+                    continue
+                *lines, rest = (rest + x).split(b"\n")
+                for line in lines:
+                    if line.startswith(b"data: {"):
+                        event = json.loads(line[6:])
+                        if mine["first"] is None and has_answer(event):
+                            mine["first"] = time.time() - t
+                        if u := event.get("usage"):
+                            mine["tokens"], mine["cached"] = u["prompt_tokens"], u["prompt_tokens_details"]["cached_tokens"]
         except OSError:
             pass
         c.close()
@@ -196,9 +270,26 @@ def stop(p):
             pass
 
 
+def more(project, password, what, *args):
+    """One more question after a restart, which needs no change of the files."""
+    with turn:
+        restart(what)
+    client = subprocess.Popen(**boxed(["opencode", "run", "--server", f"http://127.0.0.1:{OPENCODE}", "--auto", *args], project, password), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    try:
+        after[-1]["said"] = client.communicate(timeout=SECONDS)[0][-1000:]
+    except subprocess.TimeoutExpired:
+        after[-1]["said"] = "out of time"
+    finally:
+        stop(client)
+
+
 def run(name):
     project, password = make(name), secrets.token_hex(16)
     record.clear()
+    after.clear()
+    restarts.clear()
+    if RESTART:
+        restarts.update((3, 5))
     serve = subprocess.Popen(**boxed(["opencode", "serve", "--hostname", "127.0.0.1", "--port", str(OPENCODE)], project, password), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     client, late = None, False
     try:
@@ -217,15 +308,23 @@ def run(name):
             stop(client)
             said = client.communicate()[0]
         took = time.time() - t
+        steps, last = len(record), record[-1] if record else None
+        loop = longest_loop(record)
+        restarts.clear()
+        if RESTART:
+            more(project, password, "same session", "--continue", "In one sentence, without tools: what did you change, and why?")
+            more(project, password, "new session", "In one sentence: what is this project for?")
     finally:
         if client:
             stop(client)
         stop(serve)
     solved, why = judge(name, project)
-    loop = longest_loop(record)
     with open(WORK / "agent.jsonl", "a") as f:
-        f.write(json.dumps({"task": name, "solved": solved, "why": why, "late": late, "seconds": took, "steps": len(record), "loop": loop, "last": record[-1] if record else None, "said": said[-3000:]}) + "\n")
-    print(f"{'solved' if solved else 'FAILED'} {name}: {len(record)} steps, {took:.0f} s{', out of time' if late else ''}{f', stuck for {loop} steps' if loop >= 5 else ''}{'' if solved else ' | ' + why}", flush=True)
+        f.write(json.dumps({"task": name, "solved": solved, "why": why, "late": late, "seconds": took, "steps": steps, "loop": loop, "last": last, "said": said[-3000:], "restart": RESTART, "after": after}) + "\n")
+    print(f"{'solved' if solved else 'FAILED'} {name}: {steps} steps, {took:.0f} s{', out of time' if late else ''}{f', stuck for {loop} steps' if loop >= 5 else ''}{'' if solved else ' | ' + why}", flush=True)
+    for a in after:
+        first = f"first token after {a['first']:.2f} s" if a.get("first") else "no answer"
+        print(f"    restart, {a['what']}: {first}, {a.get('cached')} of {a.get('tokens')} tokens known, {a['stop']:.1f} s to stop, {a['start']:.1f} s to start", flush=True)
     return solved, loop >= 5, late
 
 
@@ -244,16 +343,18 @@ if sys.argv[2] == "selftest":
         print("ok    " if ok else "FAILED", name, "| as given:", before[1], "" if after[0] else "| solution: " + after[1])
     print("the sandbox holds;", f"{bad} checks are wrong" if bad else "all checks work")
     sys.exit(bad > 0)
-server = subprocess.Popen([str(HERE / "mlx-blood-server"), sys.argv[2], "--port", str(SERVER), *DRAFT], stderr=open(WORK / "server.log", "w"))
+(WORK / "server.log").write_text("")
+# The conversations are outside the box, and are deleted at the end.
+folder = tempfile.TemporaryDirectory(prefix="keep-", dir=WORK)
+if RESTART == "keep":
+    KEEP = ["--keep", folder.name]
 try:
-    while "http://" not in (WORK / "server.log").read_text():
-        if server.poll() is not None:
-            sys.exit("the server did not start")
-        time.sleep(0.2)
+    start_server()
     recorder = ThreadingHTTPServer(("127.0.0.1", RECORDER), Recorder)
     threading.Thread(target=recorder.serve_forever, daemon=True).start()
     results = [run(name) for name in NAMES or TASKS]
     print(f"{sum(r[0] for r in results)} of {len(results)} solved, {sum(r[1] for r in results)} stuck, {sum(r[2] for r in results)} out of time")
 finally:
-    server.send_signal(signal.SIGINT)
-    server.wait(20)
+    if server and server.poll() is None:
+        stop_server()
+    folder.cleanup()

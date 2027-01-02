@@ -15,15 +15,15 @@ acceptance:
   - text: "The answer has the same bytes as without the restart, with and without the drafter. The check compares this."
     done: false
   - text: "After a restart, the first step of OpenCode in a known project begins its answer in under 1 s."
-    done: false
+    done: true
   - text: "A file that is cut off, damaged, or from another model or version is not used. The server reads the prompt instead."
     done: true
   - text: "The files stay under their limit, only the user can read them, and without the option nothing is written."
     done: true
   - text: "While a conversation is saved, another answer pauses for at most 0.2 s at a time."
     done: true
-file_refs: ["src/saved.blood", "src/saved_tests.blood", "src/folder.blood", "src/folder_tests.blood", "src/check.blood", "src/session.blood", "src/shelf.blood", "src/model.blood", "src/attn.blood", "src/draft.blood", "src/mlx_shim.c", "server/engine.blood", "server/main.blood", "check/server.py"]
-related: ["e001", "f005", "f006", "f009", "f011", "f013"]
+file_refs: ["src/saved.blood", "src/saved_tests.blood", "src/folder.blood", "src/folder_tests.blood", "src/check.blood", "src/session.blood", "src/shelf.blood", "src/model.blood", "src/attn.blood", "src/draft.blood", "src/mlx_shim.c", "server/engine.blood", "server/main.blood", "check/server.py", "check/agent.py"]
+related: ["e001", "f005", "f006", "f009", "f010", "f011", "f012", "f013"]
 ---
 
 ## Problem
@@ -151,12 +151,33 @@ The longest times are several tokens without text, as between the thinking and t
 - **After `kill -9`,** the check finds 3 of 3 conversations again: two that had left the memory, and one that was not used for 30 s. What came after the last pause of 30 s is lost in a crash. An agent that works without such a pause for an hour loses that hour, unless its conversation had to leave the memory.
 - **Do the tests find mistakes?** 5 wrong versions were made on purpose: arrays that are not held, a busy conversation that counts as unused, a freed one that is not saved, a failed one that is tried again and again, and a request that does not wait. The unit tests find all 5, the fourth only after they were improved.
 
+## Results of step 4
+
+`check/agent.py` has `--restart keep`. The server then stops and starts again before steps 3 and 5 of a task, before one more question in the same session, and before a new session in the same project. Measured on 2027-01-02 with OpenCode 2.5.1, the drafter, and the 10 tasks of [F012](/features/f012-how-reliable-the-agent-is):
+
+| First token after a restart | Saved | Not saved (2 tasks) |
+| --- | --- | --- |
+| In the middle of a task, 19 restarts | 0.33 to 0.95 s | 5.2 to 6.2 s |
+| One more question in the same session, 10 restarts | 0.38 to 0.67 s | 6.5 to 6.7 s |
+| A new session in the same project, 10 restarts | 0.83 to 0.86 s | 5.8 to 5.9 s |
+
+The time is from the request to the first text, thinking, or call that OpenCode gets. It does not have the restart itself, about 0.3 to 0.7 s to stop and 5 s to start. Two tasks with copying took 0.37 to 0.80 s.
+
+- **All 10 tasks were solved,** and no session got stuck. OpenCode waited through each restart, because the script held its request back. Without that, its request would fail while the server is away. What OpenCode does then was not tried.
+- **In a session, the time depends on what is new.** The last answer and the results of its tools are read again, 61 to 668 tokens here.
+- **A new session needs to read only 13 tokens.** Most of its time is the title, which OpenCode asks for at once.
+- **The sessions are short,** 4,600 to 12,800 tokens, so without files most restarts cost only 5 to 7 s. The large gain is at 40,000 tokens, see step 2. No such session was tried with OpenCode.
+- **Only stopping with Ctrl-C was tried here.** These agents never rest for 30 s, so a crash in the middle of a task would lose more. See step 3.
+- **OpenCode sends everything back,** so the second acceptance item matters for it: after a restart the next answer can be another one than without. The tasks were solved all the same.
+
 ## Steps
 
 1. **Done.** Save and load a point in the library, with a check that compares bytes, and damaged files.
 2. **Done.** The files of the server, with the limit, and saving when it stops.
 3. **Done.** Saving when a conversation is freed or not used, in pieces.
-4. OpenCode with a restart in the middle of a session, in the sandbox of F010.
+4. **Done.** OpenCode with a restart in the middle of a session, in the sandbox of F010.
+
+All steps are done. The feature stays open because of the second acceptance item.
 
 ## Not part of this
 

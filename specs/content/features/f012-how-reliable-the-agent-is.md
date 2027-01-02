@@ -19,7 +19,7 @@ acceptance:
   - text: "This page says whether a guard against loops is worth building."
     done: true
 file_refs: ["check/agent.py"]
-related: ["e001", "f010", "f011"]
+related: ["e001", "f010", "f011", "f014"]
 ---
 
 ## Why
@@ -58,6 +58,8 @@ Before the run, each hidden check failed on the project as given and passed with
 - With 10 of 10, the true share of solved tasks of this kind is probably above 74% (95% confidence). It can still be well below 100%.
 - The projects have 1 to 5 small files. Large projects, long sessions, and unclear tasks were not tried.
 - The loop of F011 began after the sandbox had refused the `<<` of zsh. The sandbox allows it now, so this run did not test how the model deals with such a refusal.
+
+**Again on 2027-01-02,** with the drafter and with up to 4 restarts of the server for each task ([F014](/features/f014-conversations-on-disk)): 10 of 10 solved, and none stuck.
 
 ## A guard against loops
 
