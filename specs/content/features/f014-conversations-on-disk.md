@@ -21,7 +21,7 @@ acceptance:
   - text: "The files stay under their limit, only the user can read them, and without the option nothing is written."
     done: true
   - text: "While a conversation is saved, another answer pauses for at most 0.2 s at a time."
-    done: false
+    done: true
 file_refs: ["src/saved.blood", "src/saved_tests.blood", "src/folder.blood", "src/folder_tests.blood", "src/check.blood", "src/session.blood", "src/shelf.blood", "src/model.blood", "src/attn.blood", "src/draft.blood", "src/mlx_shim.c", "server/engine.blood", "server/main.blood", "check/server.py"]
 related: ["e001", "f005", "f006", "f009", "f011", "f013"]
 ---
@@ -124,16 +124,38 @@ Each is one run. 0.46 s of it is loading the file of 1.5 GB. It had just been wr
 - **What is deleted:** only files with names as ours, 16 digits and `.talk`. Those of another model or version are not used, and go first.
 - **A damaged file** shows only when all of it is read. Then the server reads the prompt, and the other conversations stay.
 - **One server for each folder.** It holds a lock on a file there, and a second one ends with a message before it loads the model.
-- **Only Ctrl-C and `kill` save.** After a crash, or when the window of the terminal is closed, the conversations since the last start are lost. Step 3 makes that smaller.
+- **Only Ctrl-C and `kill` save.** After a crash, or when the window of the terminal is closed, the conversations since the last start are lost. Step 3 changed that.
 - **Do the tests find mistakes?** 5 wrong versions were made on purpose: no room made before writing, a beginning that counts as a conversation, no time set at use, an error at a damaged file, and a file that agrees only in part. The unit tests find all 5.
 
 While a file is loaded, other answers wait, up to 0.9 s for 81,000 tokens. The acceptance has no limit for that, only for saving.
+
+## Results of step 3
+
+A conversation is now saved too when it was not used for 30 s, and when it has to leave the memory. The server writes a piece of about 30 ms after a step of an answer, or up to 150 ms four times per second when there are no requests.
+
+Measured on 2027-01-02 with a conversation of 80,416 tokens, 2.8 GB, which was saved while another answer was written:
+
+| | |
+| --- | --- |
+| Longest piece | 64 ms |
+| Time for the whole file | 1.2 s |
+| From one token to the next while it is saved | 66 to 89 ms, otherwise 23 ms |
+| Longest time without text | 0.21 and 0.29 s in two runs |
+
+The longest times are several tokens without text, as between the thinking and the answer, with a piece after each. A piece has at least one array, and the largest has 165 MB here. At 128,000 tokens it has 262 MB, which was not measured.
+
+- **The conversation can go on while it is saved.** The writer holds the arrays, and MLX copies them when a step would write over them. A test does this, and the file has the state before.
+- **A freed conversation stays in memory until its file is complete.** `--cache` does not count this. If more than a quarter of `--cache` would wait, the next one is not saved, and the server says so. That happens only when several large ones are freed at once, none of which rested for 30 s.
+- **A request for a conversation that is just being saved after it was freed** waits for the file.
+- **If a file cannot be written,** as on a full disk, the server says so once and goes on. It tries again after the next use of the conversation.
+- **After `kill -9`,** the check finds 3 of 3 conversations again: two that had left the memory, and one that was not used for 30 s. What came after the last pause of 30 s is lost in a crash. An agent that works without such a pause for an hour loses that hour, unless its conversation had to leave the memory.
+- **Do the tests find mistakes?** 5 wrong versions were made on purpose: arrays that are not held, a busy conversation that counts as unused, a freed one that is not saved, a failed one that is tried again and again, and a request that does not wait. The unit tests find all 5, the fourth only after they were improved.
 
 ## Steps
 
 1. **Done.** Save and load a point in the library, with a check that compares bytes, and damaged files.
 2. **Done.** The files of the server, with the limit, and saving when it stops.
-3. Saving when a conversation is freed or not used, in pieces.
+3. **Done.** Saving when a conversation is freed or not used, in pieces.
 4. OpenCode with a restart in the middle of a session, in the sandbox of F010.
 
 ## Not part of this

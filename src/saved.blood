@@ -86,34 +86,77 @@ pub fn Session.outline(c: Session) -> (Vec<u32>, u64, u64) {
 /// The bytes of a file with the beginning.
 pub fn Start.file_bytes(b: Start) -> u64 { length(b.ids.len(), if b.s.context is .Some(x) { std.num.min(x.used, STAY).to_u64() } else { 0 }) }
 
-/// Writes the last point to a file that only the user can read, and returns its bytes, or 0 when there is no point. `mark` is that of
-/// `Model.mark`, and `begin` tells that it is a kept beginning. The file gets its name when it is complete, so that a crash leaves no half of one under it.
-pub fn Session.store(c: Session, path: str, mark: u64, begin: bool) -> u64 needs { Mlx, std.sys.Fs } fails { MlxError } {
-    if c.places.is_empty() { return 0 }
-    if c.s.plain { fail MlxError { message: "a conversation in plain mode cannot be saved" } }
-    let (pos, rows, first) = c.extent()
-    let head = std.bytes.Bytes.new()
-    for x in [SIGN, FORMAT, mark, pos, rows, first, if begin { 1u64 } else { 0u64 }] { head.push_u64_le(x) }
-    let ids = std.bytes.Bytes.new()
-    for id in c.ids[0..pos] { ids.push_u32_le(id) }
-    head.push_u64_le(std.hash.xxh64(ids, std.hash.xxh64(head, 0)))
-    let part = "$path.part"
-    let n = length(pos, rows)
-    let pool = mlx_mark()
-    let done = try c.write_part(part, path, head, ids, rows, pos)
-    mlx_release(pool)
-    if done is .Err(_) { let _ = try std.sys.Fs.remove(part) }
-    done?
-    n
+/// A file that is written in pieces. It holds the arrays itself, so that the conversation can go on or be freed in the meantime.
+pub struct Writing {
+    pub ids: Vec<u32>
+    pub rows: u64
+    first: u64
+    pub bytes: u64
+    /// Whether it is a kept beginning.
+    pub begin: bool
+    /// Whether the conversation is no longer in memory.
+    pub gone: bool
+    arrays: Vec<Arr>
+    /// How many of the arrays are in the file.
+    done: u64
+    sum: u64
+    /// Empty before the file is there.
+    pub path: str
 }
-priv fn Session.write_part(c: Session, part: str, path: str, head: [u8], ids: [u8], rows: u64, pos: u64) needs { Mlx, std.sys.Fs } fails { MlxError } {
+/// The last point, which must be there, for a file. Nothing is copied. `drop` must follow if the file is not written to its end.
+pub fn Session.writing(c: Session, begin: bool) -> Writing needs { Mlx } {
+    let (ids, rows, bytes) = c.outline()
+    let (_, _, first) = c.extent()
+    let pool = mlx_mark()
+    let arrays: Vec<Arr> = [a.keep() for a in c.arrays(rows)]
+    mlx_release(pool)
+    Writing { ids, rows, first, bytes, begin, gone: false, arrays, done: 0, sum: 0, path: "" }
+}
+/// The same for a beginning.
+pub fn Start.writing(b: Start) -> Writing needs { Mlx } fails { MlxError } {
+    let c = b.talk()?
+    let w = c.writing(true)
+    c.forget(0)
+    w
+}
+/// Frees the arrays, and deletes what was written.
+pub fn Writing.drop(mut w: Writing) needs { Mlx, std.sys.Fs } {
+    for i in w.done..w.arrays.len() { w.arrays[i].free() }
+    w.done = w.arrays.len()
+    if w.path != "" { let _ = try std.sys.Fs.remove("${w.path}.part") }
+}
+/// Makes the file, which only the user can read, and writes its head. `mark` is that of `Model.mark`.
+pub fn Writing.open(mut w: Writing, path: str, mark: u64) needs { std.sys.Fs } fails { MlxError } {
+    let head = std.bytes.Bytes.new()
+    for x in [SIGN, FORMAT, mark, w.ids.len(), w.rows, w.first, if w.begin { 1u64 } else { 0u64 }] { head.push_u64_le(x) }
+    let ids = std.bytes.Bytes.new()
+    for id in w.ids { ids.push_u32_le(id) }
+    head.push_u64_le(std.hash.xxh64(ids, std.hash.xxh64(head, 0)))
+    head.push_bytes(ids)
+    w.path = path.clone()
+    let part = "$path.part"
     try {
         if std.sys.Fs.exists(part)? { std.sys.Fs.remove(part)? }
         let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(part), .CreateNew, 0o600)?
-        let r = try c.write_to(fd, path, head, ids, rows, pos)
+        let r = try std.sys.Fs.write_all(fd, head)
         std.sys.Fs.close_quiet(move fd)
         r?
-        std.sys.Fs.rename(part, path)?
+    } catch { std.sys.IoError { kind, .. } => fail bad("cannot write $path: $kind") }
+}
+/// Writes arrays until `most` ns have passed, and at least one. Returns whether the file is complete. It gets its name only then, so that a
+/// crash leaves no half of one under it.
+pub fn Writing.step(mut w: Writing, most: u64) -> bool needs { Mlx, std.sys.Fs } fails { MlxError } {
+    let path = w.path.clone()
+    try {
+        let fd = std.sys.Fs.open("$path.part", .Append)?
+        let pool = mlx_mark()
+        let r = try w.some(fd, most)
+        mlx_release(pool)
+        std.sys.Fs.close_quiet(move fd)
+        r?
+        if w.done < w.arrays.len() { return false }
+        std.sys.Fs.rename("$path.part", path)?
+        true
     } catch {
         std.sys.IoError { kind, .. } => fail bad("cannot write $path: $kind"),
         MlxError { message } => fail MlxError { message },
@@ -122,20 +165,35 @@ priv fn Session.write_part(c: Session, part: str, path: str, head: [u8], ids: [u
 priv fn append(fd: std.os.Fd, path: str, b: [u8]) needs { std.sys.Fs } fails { MlxError } {
     std.sys.Fs.write_all(fd, b) catch { std.sys.IoError { kind, .. } => fail bad("cannot write $path: $kind") }
 }
-priv fn Session.write_to(c: Session, fd: std.os.Fd, path: str, head: [u8], ids: [u8], rows: u64, pos: u64) needs { Mlx, std.sys.Fs } fails { MlxError } {
-    append(fd, path, head)?
-    append(fd, path, ids)?
-    let sum: u64 = 0
-    let all = pieces(pos, rows)
-    let arrays = c.arrays(rows)
-    for i in 0u64..all.len() {
-        let b = arrays[i].bytes(all[i].bytes, 1)?
-        sum = std.hash.xxh64(b, sum)
-        append(fd, path, b)?
+priv fn Writing.some(mut w: Writing, fd: std.os.Fd, most: u64) needs { Mlx, std.sys.Fs } fails { MlxError } {
+    let from = std.perf.now_ns()
+    let all = pieces(w.ids.len(), w.rows)
+    while w.done < all.len() {
+        let b = w.arrays[w.done].bytes(all[w.done].bytes, 1)?
+        w.sum = std.hash.xxh64(b, w.sum)
+        append(fd, w.path, b)?
+        w.arrays[w.done].free()
+        w.done += 1
+        if std.perf.now_ns() - from >= most && w.done < all.len() { return }
     }
     let end = std.bytes.Bytes.new()
-    end.push_u64_le(sum)
-    append(fd, path, end)?
+    end.push_u64_le(w.sum)
+    append(fd, w.path, end)?
+}
+
+/// Writes the last point to a file at once, and returns its bytes, or 0 when there is no point.
+pub fn Session.store(c: Session, path: str, mark: u64, begin: bool) -> u64 needs { Mlx, std.sys.Fs } fails { MlxError } {
+    if c.places.is_empty() { return 0 }
+    if c.s.plain { fail MlxError { message: "a conversation in plain mode cannot be saved" } }
+    let w = c.writing(begin)
+    try {
+        w.open(path, mark)?
+        let _ = w.step(std.u64.MAX)?
+    } catch { MlxError { message } => {
+        w.drop()
+        fail MlxError { message }
+    } }
+    w.bytes
 }
 
 /// The head of a file, which is enough to know whether a request can go on from it.

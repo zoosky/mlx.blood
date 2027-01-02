@@ -5,7 +5,7 @@ namespace mlx
 priv struct Entry { pub path: str, bytes: u64, pub saved: Option<Saved>, old: bool }
 
 /// The files are in the order of their last use. `least` is the fewest tokens that are worth a file.
-pub struct Folder { dir: str, pub limit: u64, mark: u64, pub draft: bool, pub files: Vec<Entry>, pub least: u64 }
+pub struct Folder { dir: str, pub limit: u64, pub mark: u64, pub draft: bool, pub files: Vec<Entry>, pub least: u64 }
 
 /// No folder, where nothing is found and nothing is written.
 pub fn Folder.none() -> Folder { Folder { dir: "", limit: 0, mark: 0, draft: false, files: [], least: START } }
@@ -100,29 +100,48 @@ pub fn Folder.refuse(mut f: Folder, i: u64) {
     let _ = try f.files.insert(0, x)
 }
 
-/// Writes the last point of a conversation, or a kept beginning. The file replaces those from earlier in the same conversation.
-pub fn Folder.put(mut f: Folder, c: Session, begin: bool) needs { Mlx, std.sys.Fs } fails { MlxError } {
-    let (ids, rows, n) = c.outline()
-    if ids.len() < f.least || n > f.limit { return }
+/// Whether there is a file with these tokens, and with as much context of the drafter.
+pub fn Folder.has(f: Folder, ids: [u32], rows: u64, begin: bool) -> bool { f.at(ids, rows, begin) is .Some(_) }
+priv fn Folder.at(f: Folder, ids: [u32], rows: u64, begin: bool) -> Option<u64> {
     for i in 0u64..f.files.len() {
-        let .Some(x) = f.files[i].saved else { continue }
-        if x.begin != begin { continue }
-        if x.ids == ids && x.rows >= rows { return f.touch(i) }
-        f.files[i].old = if begin { x.ids == ids } else { agreeing(x.ids, ids) == x.ids.len() }
+        if f.files[i].saved is .Some(x) { if x.begin == begin && x.rows >= rows && x.ids == ids { return .Some(i) } }
+    }
+    .None
+}
+/// Makes room for a file of `bytes` with these tokens, and returns its path. There is none when the file is there already, which then counts as
+/// used, or when it is not worth it or can never fit. `added` must follow when the file is complete.
+pub fn Folder.room(mut f: Folder, ids: [u32], rows: u64, bytes: u64, begin: bool) -> Option<str> needs { std.sys.Fs } fails { MlxError } {
+    if ids.len() < f.least || bytes > f.limit { return .None }
+    if f.at(ids, rows, begin) is .Some(i) {
+        f.touch(i)
+        return .None
+    }
+    // It replaces the files from earlier in the same conversation.
+    for i in 0u64..f.files.len() {
+        f.files[i].old = if f.files[i].saved is .Some(x) { x.begin == begin && (if begin { x.ids == ids } else { agreeing(x.ids, ids) == x.ids.len() }) } else { false }
     }
     // Room comes first, so that the files are never above the limit.
     let i: u64 = 0
-    while i < f.files.len() && f.bytes() + n > f.limit { if f.files[i].old { f.remove(i)? } else { i += 1 } }
-    f.shrink(n)?
+    while i < f.files.len() && f.bytes() + bytes > f.limit { if f.files[i].old { f.remove(i)? } else { i += 1 } }
+    f.shrink(bytes)?
     let raw = std.bytes.Bytes.new()
     for id in ids { raw.push_u32_le(id) }
-    let path = std.path.join(f.dir, "${hex16(std.hash.xxh64(raw, if begin { 1 } else { 0 }))}.talk")
-    let bytes = c.store(path, f.mark, begin)?
+    .Some(std.path.join(f.dir, "${hex16(std.hash.xxh64(raw, if begin { 1 } else { 0 }))}.talk"))
+}
+/// Takes a file into the list that was written after `room`, and deletes those that it replaces.
+pub fn Folder.added(mut f: Folder, path: str) needs { std.sys.Fs } fails { MlxError } {
     let j: u64 = 0
     while j < f.files.len() {
         if f.files[j].path == path { let _ = try f.files.remove(j) } else if f.files[j].old { f.remove(j)? } else { j += 1 }
     }
-    f.files.push(Entry { path, bytes, saved: .Some(Saved.open(path, f.mark)?), old: false })
+    f.files.push(Entry { path: path.clone(), bytes: file_size(path)?, saved: .Some(Saved.open(path, f.mark)?), old: false })
+}
+/// Writes the last point of a conversation at once.
+pub fn Folder.put(mut f: Folder, c: Session, begin: bool) needs { Mlx, std.sys.Fs } fails { MlxError } {
+    let (ids, rows, n) = c.outline()
+    let path = f.room(ids, rows, n, begin)? ?? return
+    let _ = c.store(path, f.mark, begin)?
+    f.added(path)?
 }
 priv fn hex16(x: u64) -> str {
     let out = ""

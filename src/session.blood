@@ -87,6 +87,9 @@ pub fn Session.bytes(c: Session) -> u64 {
     n
 }
 
+/// The tokens up to the last point, or 0.
+pub fn Session.point(c: Session) -> u64 { if c.places.is_empty() { 0 } else { c.places[c.places.len() - 1].point.pos } }
+
 /// How many of the tokens `ids` need not be read again when a request goes on from here.
 pub fn Session.reach(c: Session, ids: [u32]) -> u64 {
     let same = agreeing(c.ids, ids)

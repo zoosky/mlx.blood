@@ -10,6 +10,9 @@ priv const ACTIVE: u64 = 4
 priv const TALKS: u64 = 16
 /// Saved points of each conversation.
 priv const POINTS: u64 = 4
+/// The time in ns for a piece of a file, between two steps, and when there are no requests.
+priv const PIECE: u64 = 30_000_000
+priv const LONG_PIECE: u64 = 150_000_000
 /// The most bytes for one write. The queue of a connection has 256 KB.
 priv const WRITE: u64 = 32_768
 
@@ -61,6 +64,8 @@ pub fn Engine.new(move tok: mlx.Tokenizer, move model: mlx.Model, effort: str, d
     if model.draft is .Some(_) { shelf.extra = mlx.CONTEXT }
     Engine { tok: move tok, model: move model, shelf: move shelf, clock: 0, jobs: [], effort: effort.clone(), draft, boot: boot.clone() }
 }
+/// Saves what was not used for a while. The server calls this a few times per second.
+pub fn Engine.tick(mut en: Engine) needs { mlx.Mlx, std.sys.Fs, std.sys.Stdio } { if en.jobs.is_empty() { let _ = en.shelf.tend([], LONG_PIECE) } }
 /// Writes the conversations to the folder, when the server stops.
 pub fn Engine.keep(mut en: Engine) needs { mlx.Mlx, std.sys.Fs, std.sys.Stdio } {
     if en.shelf.folder.limit == 0 { return }
@@ -143,7 +148,10 @@ pub fn Engine.pull(mut en: Engine, id: u64, mut out: std.bytes.Bytes) -> http.Pu
     if en.jobs[i].reply.out.len() == 0 {
         let late = 3 * en.jobs.len()
         let turns: Vec<Turn> = [Turn { active: x.seat is .Some(_) && !x.done && x.missed <= late, reading: x.last is .None, at: x.turn } for x in en.jobs]
-        if whose(turns) == .Some(i) { en.step(i) }
+        let next = whose(turns)
+        if next == .Some(i) { en.step(i) }
+        // At most one piece for each step, so that the answers go on.
+        if next is .None || next == .Some(i) { let _ = en.shelf.tend(en.busy(), PIECE) }
     }
     if en.jobs[i].broken { return http.PullStep.Abort }
     let from = en.jobs[i].sent
@@ -162,7 +170,7 @@ pub fn Engine.pull(mut en: Engine, id: u64, mut out: std.bytes.Bytes) -> http.Pu
 }
 
 /// Ends the answer of a request with an error. The others go on.
-priv fn Engine.fail_job(mut en: Engine, i: u64, message: str) needs { mlx.Mlx, std.sys.Stdio } {
+priv fn Engine.fail_job(mut en: Engine, i: u64, message: str) needs { mlx.Mlx, std.sys.Fs, std.sys.Stdio } {
     std.sys.Stdio.eprintln("${en.jobs[i].reply.id}: $message")
     // Its caches may be half of a step ahead.
     let busy = en.busy()

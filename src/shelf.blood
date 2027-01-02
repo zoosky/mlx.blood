@@ -6,6 +6,10 @@ priv struct Seat {
     pub session: Session
     /// Of the clock, when a request last came here.
     used: u64
+    /// The time in ns when it was last busy.
+    seen: u64
+    /// The tokens of its point when it was given to be saved, or 0.
+    tried: u64
 }
 
 /// What a new conversation needs without its tokens, what a token needs in the 8 visits that keep everything, and a point.
@@ -18,13 +22,14 @@ priv const STARTS: u64 = 4
 pub const START: u64 = 1024
 
 /// A beginning, and when a request last had it.
-priv struct Kept { pub start: Start, used: u64 }
+priv struct Kept { pub start: Start, used: u64, seen: u64, tried: bool }
 
-/// `limit` is in bytes, and `extra` too: what a new conversation needs for the drafter.
-pub struct Shelf { pub seats: Vec<Seat>, pub starts: Vec<Kept>, clock: u64, most: u64, points: u64, pub limit: u64, pub extra: u64, pub folder: Folder }
+/// `limit` is in bytes, and `extra` too: what a new conversation needs for the drafter. The files in `queue` are written in turn. Those of
+/// conversations that are not busy for `rest` ns are written too.
+pub struct Shelf { pub seats: Vec<Seat>, pub starts: Vec<Kept>, clock: u64, most: u64, points: u64, pub limit: u64, pub extra: u64, pub folder: Folder, pub queue: Vec<Writing>, pub rest: u64 }
 
 /// Holds at most `most` conversations with `points` places to go on from in each, and frees old ones to stay under `limit` bytes.
-pub fn Shelf.new(most: u64, points: u64, limit: u64) -> Shelf { Shelf { seats: [], starts: [], clock: 0, most, points, limit, extra: 0, folder: Folder.none() } }
+pub fn Shelf.new(most: u64, points: u64, limit: u64) -> Shelf { Shelf { seats: [], starts: [], clock: 0, most, points, limit, extra: 0, folder: Folder.none(), queue: [], rest: 30_000_000_000 } }
 
 /// What there is to know of a conversation for the choice: how many tokens of the request it has, how many it holds, when it was used, and
 /// whether an answer is written there.
@@ -93,27 +98,34 @@ priv fn Shelf.find_start(h: Shelf, ids: [u32], least: u64) -> Option<u64> {
     best
 }
 /// Keeps a copy of conversation `i` as it is now, for others that begin like it. It may take a quarter of the limit.
-pub fn Shelf.keep_start(mut h: Shelf, i: u64, busy: [u64]) needs { Mlx } fails { MlxError } {
+pub fn Shelf.keep_start(mut h: Shelf, i: u64, busy: [u64]) needs { Mlx, std.sys.Stdio } fails { MlxError } {
     let n = h.seats[i].session.ids.len()
     if n < START || n * TOKEN + POINT > h.limit / 4 || h.find_start(h.seats[i].session.ids, n - 1) is .Some(_) { return }
     let start = h.seats[i].session.copy_start()?
-    if h.starts.len() == STARTS { if h.old_start() is .Some(old) { h.drop_start(old) } }
-    h.starts.push(Kept { start, used: h.clock })
+    if h.starts.len() == STARTS { if h.old_start() is .Some(old) {
+        h.leave_start(old)
+        h.drop_start(old)
+    } }
+    h.starts.push(Kept { start, used: h.clock, seen: std.perf.now_ns(), tried: false })
     h.fit(busy, 0)
 }
 /// Frees what was not used for the longest time, until `more` bytes fit under the limit too, or only busy conversations are left.
-pub fn Shelf.fit(mut h: Shelf, busy: [u64], more: u64) needs { Mlx } {
+pub fn Shelf.fit(mut h: Shelf, busy: [u64], more: u64) needs { Mlx, std.sys.Stdio } {
     while h.bytes() + more > h.limit {
         let seat = oldest(h.offers([], busy))
         let start = h.old_start()
         if seat is .Some(i) {
             if start is .Some(j) { if h.starts[j].used < h.seats[i].used {
+                h.leave_start(j)
                 h.drop_start(j)
                 continue
             } }
+            h.leave(i)
             h.seats[i].session.clear()
         } else {
-            h.drop_start(start ?? return)
+            let j = start ?? return
+            h.leave_start(j)
+            h.drop_start(j)
         }
     }
 }
@@ -121,7 +133,7 @@ pub fn Shelf.fit(mut h: Shelf, busy: [u64], more: u64) needs { Mlx } {
 /// Finds the conversation for the tokens of a request, and goes to the last place that agrees with them.
 /// Returns its number, which stays the same, and how many of the tokens it has read already. Answers are written in the conversations `busy`.
 /// If a kept beginning has more of them than any conversation, a new one goes on from its copy. If a file has many more, it is loaded.
-/// There is none when the request has to wait for one of them, for a place or for memory. If nothing is busy, there always is one.
+/// There is none when the request has to wait for one of them, for a place, for memory, or for a file that `tend` writes.
 pub fn Shelf.start(mut h: Shelf, ids: [u32], busy: [u64]) -> Option<(u64, u64)> needs { Mlx, std.sys.Fs, std.sys.Stdio } fails { MlxError } {
     let offers = h.offers(ids, busy)
     let reach: u64 = 0
@@ -130,6 +142,9 @@ pub fn Shelf.start(mut h: Shelf, ids: [u32], busy: [u64]) -> Option<(u64, u64)> 
     let known = if start is .Some(j) { h.starts[j].start.ids.len() } else { reach }
     // To read a few tokens is faster than to load a file.
     let file = h.folder.find(ids, known + START - 1)
+    // One that was just freed is soon in a file.
+    let soon = std.num.max(known, if file is .Some(f) { if h.folder.files[f].saved is .Some(x) { x.ids.len() } else { 0 } } else { 0 }) + START
+    for w in h.queue { if w.gone && w.ids.len() >= soon && agreeing(w.ids, ids) == w.ids.len() { return .None } }
     let fresh = start is .Some(_) || file is .Some(_)
     if fresh { for k in 0u64..offers.len() { offers[k].reach = 0 } }
     let i = choose(offers, h.most) ?? return .None
@@ -138,12 +153,17 @@ pub fn Shelf.start(mut h: Shelf, ids: [u32], busy: [u64]) -> Option<(u64, u64)> 
     let held = if had == 0 { 0 } else { h.seats[i].session.bytes() }
     for b in busy { held += h.seats[b].session.bytes() }
     if busy.len() > 0 && held + more > h.limit { return .None }
-    if i == h.seats.len() { h.seats.push(Seat { session: Session.new(h.points), used: 0 }) }
-    if had == 0 { h.seats[i].session.clear() }
+    if i == h.seats.len() { h.seats.push(Seat { session: Session.new(h.points), used: 0, seen: 0, tried: 0 }) }
+    if had == 0 {
+        h.leave(i)
+        h.seats[i].session.clear()
+    }
     let mine = busy.to_vec()
     mine.push(i)
     h.clock += 1
     h.seats[i].used = h.clock
+    h.seats[i].seen = std.perf.now_ns()
+    h.seats[i].tried = 0
     if file is .Some(f) {
         h.fit(mine, more)
         start = h.load(i, f) catch { MlxError { message } => {
@@ -176,8 +196,11 @@ priv fn Shelf.load(mut h: Shelf, i: u64, f: u64) -> Option<u64> needs { Mlx, std
     let out: Option<u64> = .None
     if x.begin && small {
         let start = Start.load(x, h.folder.draft)?
-        if h.starts.len() == STARTS { if h.old_start() is .Some(old) { h.drop_start(old) } }
-        h.starts.push(Kept { start, used: h.clock })
+        if h.starts.len() == STARTS { if h.old_start() is .Some(old) {
+            h.leave_start(old)
+            h.drop_start(old)
+        } }
+        h.starts.push(Kept { start, used: h.clock, seen: from, tried: true })
         out = .Some(h.starts.len() - 1)
     } else { h.seats[i].session.load(x, h.folder.draft)? }
     h.folder.touch(f)
@@ -185,10 +208,104 @@ priv fn Shelf.load(mut h: Shelf, i: u64, f: u64) -> Option<u64> needs { Mlx, std
     out
 }
 
+/// Whether a conversation has to be written. If it is in the queue and goes from memory now, that is noted.
+priv fn Shelf.wanted(mut h: Shelf, ids: [u32], rows: u64, bytes: u64, begin: bool, gone: bool) -> bool needs { std.sys.Stdio } {
+    if h.folder.limit == 0 || ids.len() < h.folder.least || bytes > h.folder.limit { return false }
+    let waiting: u64 = 0
+    for i in 0u64..h.queue.len() {
+        if h.queue[i].begin == begin && h.queue[i].ids == ids {
+            if gone { h.queue[i].gone = true }
+            return false
+        }
+        if h.queue[i].gone { waiting += h.queue[i].bytes }
+    }
+    if h.folder.has(ids, rows, begin) { return false }
+    // What waits is still in memory, though nothing counts it. So it must not become much.
+    if gone && waiting > 0 && waiting + bytes > h.limit / 4 {
+        std.sys.Stdio.eprintln("a conversation of ${ids.len()} tokens is not saved, because others wait for that")
+        return false
+    }
+    true
+}
+/// Puts the last point of conversation `i` in the queue, before it is freed.
+priv fn Shelf.leave(mut h: Shelf, i: u64) needs { Mlx, std.sys.Stdio } {
+    let (ids, rows, bytes) = h.seats[i].session.outline()
+    if h.wanted(ids, rows, bytes, false, true) {
+        let w = h.seats[i].session.writing(false)
+        w.gone = true
+        h.queue.push(w)
+    }
+}
+priv fn Shelf.leave_start(mut h: Shelf, i: u64) needs { Mlx, std.sys.Stdio } {
+    let ids = h.starts[i].start.ids.clone()
+    if h.wanted(ids, 0, h.starts[i].start.file_bytes(), true, true) {
+        try {
+            let w = h.starts[i].start.writing()?
+            w.gone = true
+            h.queue.push(w)
+        } catch { MlxError { message } => std.sys.Stdio.eprintln("a beginning is not saved: $message") }
+    }
+}
+/// Puts one that was not busy for `rest` ns in the queue.
+priv fn Shelf.find_idle(mut h: Shelf, now: u64) needs { Mlx, std.sys.Stdio } {
+    for i in 0u64..h.starts.len() {
+        if h.starts[i].tried || now < h.starts[i].seen + h.rest { continue }
+        h.starts[i].tried = true
+        let ids = h.starts[i].start.ids.clone()
+        if h.wanted(ids, 0, h.starts[i].start.file_bytes(), true, false) {
+            try { h.queue.push(h.starts[i].start.writing()?) } catch { MlxError { message } => std.sys.Stdio.eprintln("a beginning is not saved: $message") }
+            return
+        }
+    }
+    for i in 0u64..h.seats.len() {
+        if now < h.seats[i].seen + h.rest { continue }
+        let n = h.seats[i].session.point()
+        if n == 0 || h.seats[i].tried == n { continue }
+        h.seats[i].tried = n
+        let (ids, rows, bytes) = h.seats[i].session.outline()
+        if h.wanted(ids, rows, bytes, false, false) {
+            h.queue.push(h.seats[i].session.writing(false))
+            return
+        }
+    }
+}
+/// Writes the next piece of a file, for about `most` ns. The conversations `busy` are in use. Returns whether there is more to write.
+pub fn Shelf.tend(mut h: Shelf, busy: [u64], most: u64) -> bool needs { Mlx, std.sys.Fs, std.sys.Stdio } {
+    if h.folder.limit == 0 { return false }
+    let now = std.perf.now_ns()
+    for i in busy { h.seats[i].seen = now }
+    if h.queue.is_empty() { h.find_idle(now) }
+    if h.queue.is_empty() { return false }
+    let done = true
+    try { done = h.write_on(most)? } catch { MlxError { message } => {
+        std.sys.Stdio.eprintln("a conversation is not saved: $message")
+        h.queue[0].drop()
+    } }
+    if done { let _ = try h.queue.remove(0) }
+    h.queue.len() > 0
+}
+/// Returns whether the first file of the queue is complete, or not needed.
+priv fn Shelf.write_on(mut h: Shelf, most: u64) -> bool needs { Mlx, std.sys.Fs } fails { MlxError } {
+    if h.queue[0].path == "" {
+        let w = h.queue[0].ids.clone()
+        let .Some(path) = h.folder.room(w, h.queue[0].rows, h.queue[0].bytes, h.queue[0].begin)? else {
+            h.queue[0].drop()
+            return true
+        }
+        h.queue[0].open(path, h.folder.mark)?
+        return false
+    }
+    if !h.queue[0].step(most)? { return false }
+    let path = h.queue[0].path.clone()
+    h.folder.added(path)?
+    true
+}
+
 /// What can be written to a file, and when a request last had it.
 priv struct Item { used: u64, begin: bool, at: u64, bytes: u64 }
 /// Writes the conversations and beginnings to the folder: those that were used last, as many as fit under its limit. Returns how many it has now.
 pub fn Shelf.keep(mut h: Shelf) -> u64 needs { Mlx, std.sys.Fs, std.sys.Stdio } {
+    while h.queue.len() > 0 { let _ = h.tend([], std.u64.MAX) }
     let items: Vec<Item> = []
     for i in 0u64..h.seats.len() {
         let (ids, _, bytes) = h.seats[i].session.outline()
@@ -221,9 +338,11 @@ priv fn Shelf.keep_file(mut h: Shelf, i: u64) needs { Mlx, std.sys.Fs } fails { 
 }
 
 /// Forgets the conversation `at` after an error, and all that are not busy, because the memory may be full.
-pub fn Shelf.fail_at(mut h: Shelf, at: Option<u64>, busy: [u64]) needs { Mlx } {
+pub fn Shelf.fail_at(mut h: Shelf, at: Option<u64>, busy: [u64]) needs { Mlx, std.sys.Fs } {
+    for i in 0u64..h.queue.len() { h.queue[i].drop() }
+    h.queue = []
     for i in 0u64..h.seats.len() { if at == .Some(i) || !has(busy, i) { h.seats[i].session.clear() } }
     while h.starts.len() > 0 { h.drop_start(0) }
 }
 /// Forgets everything.
-pub fn Shelf.clear(mut h: Shelf) needs { Mlx } { h.fail_at(.None, []) }
+pub fn Shelf.clear(mut h: Shelf) needs { Mlx, std.sys.Fs } { h.fail_at(.None, []) }

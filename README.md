@@ -73,7 +73,7 @@ It has the chat interface of OpenAI, whole and streamed, for programs on this Ma
 | `--effort NAME` | How much the model thinks when a request has no `reasoning_effort`. `none` if not given |
 | `--draft WAY` | How it guesses tokens, see above |
 | `--cache GB` | The most memory for conversations, so that they need not be read again. 8 if not given |
-| `--keep DIR` | Saves conversations in this folder when the server stops, see below. Nothing is saved without it |
+| `--keep DIR` | Saves conversations in this folder, see below. Nothing is saved without it |
 | `--keep-limit GB` | The most space for these files. 20 if not given. Those that were not used for the longest time are deleted first |
 
 The thinking comes in `reasoning_content`. Tools work, with `tool_choice` as `auto` or `none`. What would change the answer and is not supported, such as `n`, `response_format`, or a forced call, gets an error. Unknown fields are ignored. The coding agent OpenCode works with it, see [F010](specs/content/features/f010-coding-agent.md) for its settings. It takes as much memory as `mlx-blood`, and the conversations. A single long one can go above the limit of `--cache`. Do not run both next to other large models.
@@ -84,7 +84,7 @@ The thinking comes in `reasoning_content`. Tools work, with `tool_choice` as `au
 ./mlx-blood-server $M --keep ~/.mlx-blood            # makes the folder if it is missing
 ```
 
-Ctrl-C then saves the conversations of at least 1,024 tokens, and after the next start they go on from there. On an M3 Ultra, a conversation of 40,000 tokens went on after 0.7 s instead of 68 s. A file has 0.3 to 3 GB. After a crash, or when the window of the terminal is closed, what came since the last start is lost.
+The server then saves conversations of at least 1,024 tokens: when they were not used for 30 seconds, when they have to leave the memory, and when it stops. After the next start they go on from there. On an M3 Ultra, a conversation of 40,000 tokens went on after 0.7 s instead of 68 s. A file has 0.3 to 3 GB. After a crash, or when the window of the terminal is closed, a conversation goes on from its last pause of 30 seconds. An agent that works without such a pause is not saved in that time.
 
 **The files contain your conversations**, and they are not encrypted. Only your user can read them. To delete them, stop the server and delete the folder.
 

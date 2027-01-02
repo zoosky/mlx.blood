@@ -62,3 +62,10 @@ pub layer Server(state: std.sync.Shared<std.sync.Mutex<Engine>>, port: u16, wake
     }
     fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) { std.sync.Shared.with_mutex(state, { mut en => en.drop(meta.request_id) }) }
 }
+/// Saves conversations while there are no requests.
+pub layer Tick(state: std.sync.Shared<std.sync.Mutex<Engine>>): http.Ticker needs { mlx.Mlx, std.sys.Fs, std.sys.Stdio } {
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        std.sync.Shared.with_mutex(state, { mut en => en.tick() })
+        http.TickAction.Continue
+    }
+}

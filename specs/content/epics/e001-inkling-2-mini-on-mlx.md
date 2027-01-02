@@ -33,7 +33,7 @@ Inkling 2 Mini runs in llama.blood only on NVIDIA GPUs. mlx.blood runs it on a M
 | F011 | Faster first answers for agents. Done |
 | F012 | How reliable the coding agent is. Done |
 | F013 | Drafting, for fewer steps per answer. Done |
-| F014 | Conversations on disk, for a restart in a long session. 2 of 4 steps are done: the server saves them when it stops |
+| F014 | Conversations on disk, for a restart in a long session. 3 of 4 steps are done, only the test with OpenCode is open |
 
 F003 comes before F004, because work on speed changes the code that the checks protect.
 

@@ -440,6 +440,59 @@ def restart():
     start()
 
 
+def crash():
+    """Conversations that are saved while the server runs: one that is not used, and those that have to leave the memory."""
+    stop()
+
+    def text(name, n):
+        return [{"role": "user", "content": f"This is the text of {name}. " + " ".join(f"{name} wrote line {i} of the long list." for i in range(n)) + " Who wrote this? Reply with only the name."}]
+
+    def wait(what, most):
+        t = time.time()
+        while not what() and time.time() - t < most:
+            time.sleep(0.2)
+        return time.time() - t
+
+    with tempfile.TemporaryDirectory() as keep:
+        def count():
+            return len([n for n in os.listdir(keep) if n.endswith(".talk")])
+
+        # 2 GB have room for the answer about tea and one of these conversations.
+        start("--keep", keep, "--cache", "2")
+        first = ask(text("Rosa", 900), max_tokens=5).usage.prompt_tokens
+        check("a conversation in use has no file", count() == 0)
+        at, other = [], []
+
+        def more():
+            for name in ("Emil", "Vera"):
+                ask(text(name, 900), max_tokens=5)
+                other.append((time.time(), count()))
+
+        thread = threading.Thread(target=more)
+        for c in ask("Write 2000 words about the history of tea.", stream=True, max_tokens=1000):
+            if has_text(c):
+                at.append(time.time())
+            if len(at) == 20 and not thread.is_alive() and not other:
+                thread.start()
+        thread.join()
+        gaps = [b - a for a, b in zip(at, at[1:])]
+        took = wait(lambda: count() >= 2, 10)
+        check("those that leave the memory are saved", count() >= 2, f"{count()} files, {took:.1f} s after the answers")
+        # Vera needs the place of Emil, so the file of Rosa was written before. Parts of the long questions are read between the tokens too.
+        check("an answer goes on meanwhile", max(gaps) < 1.5 and other[1][1] > 0 and other[1][0] < at[-1], f"longest pause {max(gaps):.2f} s, {first} tokens in each, files {other[0][1]}, {other[1][1]}")
+        wait(lambda: count() >= 3, 45)
+        took = time.time() - other[1][0]
+        check("one that is not used for 30 s is saved", count() == 3 and 30 <= took < 45, f"after {took:.0f} s")
+        server.kill()
+        server.wait()
+        reader.join()
+        start("--keep", keep)
+        back = [ask(text(n, 900), max_tokens=200) for n in ("Rosa", "Emil", "Vera")]
+        check("after a crash, all go on", all(b.usage.prompt_tokens_details.cached_tokens == b.usage.prompt_tokens for b in back) and all(n in b.choices[0].message.content for n, b in zip(("Rosa", "Emil", "Vera"), back)), str([b.choices[0].message.content for b in back]))
+        stop()
+    start()
+
+
 def speed():
     q = "Write 400 words about the history of tea."
     ask("Hi", max_tokens=1)
@@ -456,7 +509,7 @@ def speed():
 
 start()
 try:
-    for part in (answers, talk, turns, share, begin, tools, agent, long, errors, line, restart, speed):
+    for part in (answers, talk, turns, share, begin, tools, agent, long, errors, line, restart, crash, speed):
         if not PARTS or part.__name__ in PARTS:
             part()
     # After another program used the GPU, as chat in speed(), the first step takes up to 4 s, and nothing can stop a step.

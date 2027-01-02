@@ -112,8 +112,8 @@ test "conversations and beginnings come back after a restart" {
         let b = made_talk(1030, 0, 2)?
         let other = b.ids.clone()
         other.push(5)
-        h.seats.push(Seat { session: c, used: 1 })
-        h.seats.push(Seat { session: b, used: 2 })
+        h.seats.push(Seat { session: c, used: 1, seen: 0, tried: 0 })
+        h.seats.push(Seat { session: b, used: 2, seen: 0, tried: 0 })
         h.keep_start(1, [])?
         assert h.keep() == 3
         // The conversation goes on from its place in memory. That is how it must look after loading.
@@ -152,5 +152,102 @@ test "conversations and beginnings come back after a restart" {
         assert h.start(other, [])? == .Some((1, 1030))
         h.clear()
         gone(mut d)
+    }
+}
+
+test "a conversation is saved in pieces while it goes on, when it rests, and when it is freed" {
+    provide { Mlx, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        mlx_open()?
+        let tmp = std.r#test.TempDir.with_prefix("keep")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.join("k")?
+        lock_folder(dir)?.release()
+        let n: u64 = 1100
+        let h = Shelf.new(4, 2, 8_000_000_000)
+        h.folder = Folder.open(dir, 4_000_000_000, 77, true)?
+        h.seats.push(Seat { session: made_talk(n.to_i32(), 3, 1)?, used: 1, seen: std.perf.now_ns(), tried: 0 })
+        let ask = h.seats[0].session.ids[0..n].to_vec()
+        ask.push(5)
+        // It was just used.
+        assert !h.tend([], 0) && h.queue.is_empty()
+        // An answer is written in it.
+        h.seats[0].seen = 0
+        h.rest = 1_000_000_000_000
+        assert !h.tend([0], 0) && h.queue.is_empty()
+        h.rest = 0
+        assert h.tend([], 0) && h.queue.len() == 1
+        for _i in 0u64..20 { assert h.tend([], 0) }
+        // It goes back and on while the file is written. The next step writes over the rows after the point, and then past the free room.
+        let c = Session.new(2)
+        std.mem.swap(mut c, mut h.seats[0].session)
+        assert c.start(ask)? == n
+        let want = all_bytes(c)?
+        let seed: u64 = 9
+        for t in [2i32, 1100] {
+            let pool = mlx_mark()
+            let old = c.s.held()
+            for v in 0u64..VISITS {
+                let m = c.s.mem[v]
+                m.add(made([t, 8, 128], BF16, mut seed), made([t, 8, 128], BF16, mut seed), visit_layer(v) % 6 == 5, t)
+                c.s.mem[v] = m
+            }
+            c.s.settle([])?
+            for a in old { a.free() }
+            mlx_release(pool)
+        }
+        h.seats[0].session = c
+        let parts: u64 = 0
+        for x in names_in(dir)? { if x.ends_with(".talk.part") { parts += 1 } }
+        assert parts == 1
+        let steps: u64 = 0
+        while h.tend([], 0) { steps += 1 }
+        assert steps > 200 && h.folder.count() == 1
+        // Once is enough.
+        assert !h.tend([], 0) && h.queue.is_empty()
+        let d = Session.new(1)
+        d.load(Saved.open(h.folder.files[0].path, 77)?, true)?
+        assert all_bytes(d)? == want
+        gone(mut d)
+        h.clear()
+
+        // Freed for another one: it waits in the queue, and a request for it waits for the file.
+        h.folder = Folder.open(dir, 4_000_000_000, 78, true)?
+        h.seats[0].session = made_talk(n.to_i32(), 0, 1)?
+        let before = mlx_active()
+        h.rest = 1_000_000_000_000
+        h.limit = 1
+        h.fit([], 0)
+        assert h.seats[0].session.ids.is_empty() && h.queue.len() == 1 && h.queue[0].gone
+        h.limit = 8_000_000_000
+        assert h.start(ask, [])? is .None
+        while h.tend([], 0) {}
+        assert h.queue.is_empty() && h.folder.count() == 1
+        assert h.start(ask, [])? == .Some((0, n))
+        // A second one that is freed meanwhile is not saved if that took too much memory.
+        h.clear()
+        for i in 0u64..3 {
+            h.seats.push(Seat { session: made_talk(1030 + i.to_i32(), 0, 2 + i)?, used: 9 + i, seen: 0, tried: 0 })
+        }
+        h.limit = 1
+        h.fit([], 0)
+        assert h.queue.len() == 1
+        // An error forgets what waits, and frees it.
+        h.clear()
+        assert h.queue.is_empty() && mlx_active() + 100_000_000 < before
+
+        // Without a folder that can be written, the server goes on.
+        h.folder = Folder.open(dir, 4_000_000_000, 77, true)?
+        h.folder.dir = "$dir/none"
+        h.rest = 0
+        h.seats[0].session = made_talk(1040, 0, 7)?
+        while h.tend([], 0) {}
+        assert h.queue.is_empty() && h.seats[0].session.ids.len() == 1040
+        // It is not tried again and again, but only after the next use.
+        h.folder.dir = dir.clone()
+        assert !h.tend([], 0) && h.queue.is_empty() && h.folder.count() == 0
+        h.seats[0].tried = 0
+        while h.tend([], 0) {}
+        assert h.folder.count() == 1
+        h.clear()
     }
 }
